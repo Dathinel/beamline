@@ -26,16 +26,24 @@ internal sealed class Ajustes
 
     public static Ajustes Cargar(string archivo)
     {
+        Ajustes a = new();
         try
         {
             if (File.Exists(archivo))
-                return JsonSerializer.Deserialize(File.ReadAllText(archivo), AjustesJson.Default.Ajustes) ?? new Ajustes();
+                a = JsonSerializer.Deserialize(File.ReadAllText(archivo), AjustesJson.Default.Ajustes) ?? a;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
         {
-            // Dañado: se empieza de cero sin pisarlo hasta el próximo guardado.
+            // Dañado o ilegible: se empieza de cero sin pisarlo hasta el próximo guardado.
         }
-        return new Ajustes();
+        // Un null escrito a mano o por otra versión no debe impedir arrancar.
+        Ajustes def = new();
+        if (string.IsNullOrWhiteSpace(a.Alias)) a.Alias = def.Alias;
+        if (string.IsNullOrWhiteSpace(a.Carpeta)) a.Carpeta = def.Carpeta;
+        if (string.IsNullOrWhiteSpace(a.Rele)) a.Rele = def.Rele;
+        a.Equipos = [.. (a.Equipos ?? []).Where(g => !string.IsNullOrEmpty(g?.Clave))];
+        foreach (Guardado g in a.Equipos) g.Alias ??= "";
+        return a;
     }
 
     public void Guardar(string archivo)

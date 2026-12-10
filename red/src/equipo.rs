@@ -49,6 +49,8 @@ const OFERTAS_POR_MINUTO: usize = 10;
 const TRANSFERENCIAS: usize = 4;
 const AVANCE: Duration = Duration::from_millis(250);
 const MAX_EVENTOS: usize = 4096;
+/// El resultado de «recibir» va en un marco local de 1 MiB; un evento solo no pasa de ~920 KiB.
+const MAX_BYTES_RECIBIR: usize = 900 * 1024;
 const ESPERA_CONEXION: Duration = Duration::from_secs(30);
 const RESERVA_DIAS: u64 = 7;
 /// Sin avanzar en este tiempo se da la transferencia por perdida y se suelta su turno.
@@ -95,6 +97,7 @@ type TurnoGrupo = tokio::sync::OnceCell<tokio::sync::OwnedSemaphorePermit>;
 /// Tamaño y fecha de un archivo al importarlo: si cambian, el envío termina con `huella`.
 type Firma = (u64, Option<SystemTime>);
 
+#[derive(Clone)]
 struct Archivo {
     nombre: String,
     tamano: u64,
@@ -143,6 +146,9 @@ struct Interno {
     cerrar: CancellationToken,
     /// Direcciones de los billetes, para que el descargador encuentre a los equipos por su clave.
     memoria: MemoryLookup,
+    /// Cuántas recepciones de grupo en curso usan cada dirección que apuntó un grupo: se olvida con la última.
+    direcciones_grupo: Mutex<HashMap<EndpointId, usize>>,
+    solo_rele: bool,
     /// Bytes de datos servidos en total (los de todos los envíos y los que se sirven a un grupo).
     subidos: AtomicU64,
     /// Con el relé de n0, los archivos solo van por conexión directa (fase 0: por n0 iban a 0,04 MiB/s).
@@ -308,6 +314,8 @@ impl Equipo {
                 turnos_recepcion: Semaphore::new(TRANSFERENCIAS),
                 cerrar: CancellationToken::new(),
                 memoria,
+                direcciones_grupo: Mutex::default(),
+                solo_rele: c.solo_rele,
                 subidos: AtomicU64::new(0),
                 exigir_directa: matches!(c.rele, Rele::N0),
                 progreso: Mutex::default(),
@@ -407,7 +415,16 @@ impl Equipo {
             {
                 let mut cola = self.0.eventos.lock().unwrap();
                 if !cola.cola.is_empty() {
-                    return cola.cola.drain(..).collect();
+                    let mut lote = Vec::new();
+                    let mut peso = 0;
+                    while let Some(ev) = cola.cola.front() {
+                        peso += serde_json::to_vec(ev).map_or(0, |b| b.len()) + 1;
+                        if !lote.is_empty() && peso > MAX_BYTES_RECIBIR {
+                            break;
+                        }
+                        lote.extend(cola.cola.pop_front());
+                    }
+                    return lote;
                 }
             }
             tokio::select! {
@@ -519,7 +536,7 @@ impl Equipo {
                 let id: EndpointId = a.parse().map_err(|_| {
                     Fallo(
                         "invalid-parameters",
-                        "«a» tiene que ser una clave o un billete.".into(),
+                        "El destino no es una clave ni un ticket válido.".into(),
                     )
                 })?;
                 EndpointAddr::new(id)
@@ -542,20 +559,38 @@ impl Equipo {
             );
         }
         let mut vistos = HashSet::new();
-        for (i, (ruta, nombre)) in archivos.iter().enumerate() {
+        for (ruta, nombre) in &archivos {
             if !nombres::valido(nombre) || !vistos.insert(nombre.to_lowercase()) {
                 return Err(Fallo(
                     "nombre-invalido",
-                    format!("El nombre {i} no es válido o está repetido."),
+                    format!("«{nombre}» no vale como nombre de archivo o está repetido."),
                 ));
             }
             if !ruta.is_absolute() || !ruta.is_file() {
                 return Err(Fallo(
                     "invalid-parameters",
-                    format!("El archivo {i} no existe o no es una ruta absoluta."),
+                    format!("«{nombre}» ya no existe o no es un archivo."),
                 ));
             }
         }
+        let grupo: Option<Vec<String>> =
+            (destinos.len() > 1).then(|| destinos.iter().map(billete::crear).collect());
+        // Se comprueba antes de sacar las huellas: el tamaño más largo posible sobrestima unos bytes por archivo.
+        let de_prueba: Vec<Archivo> = archivos
+            .iter()
+            .map(|(_, nombre)| Archivo {
+                nombre: nombre.clone(),
+                tamano: u64::MAX,
+                hash: Hash::from_bytes([0; 32]),
+            })
+            .collect();
+        if marco_oferta(&self.0.alias, &de_prueba, grupo.as_deref()).len() - 4 > marco::MAX_PAR {
+            return fallo(
+                "demasiado-grande",
+                "Los nombres de los archivos no caben en una oferta. Envíalos en varias veces o comprímelos.",
+            );
+        }
+        drop(de_prueba);
         let mut envios = Vec::with_capacity(destinos.len());
         for _ in &destinos {
             let id = self.nuevo_id();
@@ -566,10 +601,10 @@ impl Equipo {
             envios.push((id, eventos, self.0.cerrar.child_token()));
         }
         for d in &destinos {
+            // Una dirección que da el usuario deja de ser «del grupo»: ninguna recepción la olvida.
+            self.0.direcciones_grupo.lock().unwrap().remove(&d.id);
             self.0.memoria.add_endpoint_info(d.clone());
         }
-        let grupo: Option<Vec<String>> =
-            (destinos.len() > 1).then(|| destinos.iter().map(billete::crear).collect());
         let ids: Vec<u64> = envios.iter().map(|(id, _, _)| *id).collect();
         {
             let mut activos = self.0.activos.lock().unwrap();
@@ -593,21 +628,31 @@ impl Equipo {
         let turno_grupo = (destinos.len() > 1).then(|| Arc::new(tokio::sync::OnceCell::new()));
         let e = self.clone();
         tokio::spawn(async move {
-            let importado = e.importar(&archivos, &todos).await;
+            // La importación corre a la vez que los envíos: cancelar uno no espera a las huellas de todos.
+            let importado = tokio::sync::OnceCell::new();
+            let listo = CancellationToken::new();
+            let importar = async {
+                let _ = importado.set(e.importar(&archivos, &todos).await);
+                listo.cancel();
+            };
             let tareas =
                 envios
                     .into_iter()
                     .zip(destinos)
                     .map(|((id, eventos, cancelar), destino)| {
                         let e = e.clone();
-                        let importado = importado.as_ref();
+                        let (importado, listo) = (&importado, &listo);
                         let grupo = grupo.as_deref();
                         let turno_grupo = turno_grupo.clone();
                         let archivos = &archivos;
                         async move {
                             let _eventos = eventos;
-                            let r = match importado {
-                                Ok((lista, _, firmas)) => {
+                            tokio::select! {
+                                _ = listo.cancelled() => {}
+                                _ = cancelar.cancelled() => {}
+                            }
+                            let r = match importado.get() {
+                                Some(Ok((lista, _, firmas))) => {
                                     e.enviar(
                                         id,
                                         destino,
@@ -620,8 +665,11 @@ impl Equipo {
                                     )
                                     .await
                                 }
-                                Err(error) => Err(*error),
+                                Some(Err(error)) => Err(*error),
+                                None => Err("cancelado"),
                             };
+                            // Terminado de cualquier forma, su testigo se cancela: así acaba la tarea que vigila «todos».
+                            cancelar.cancel();
                             e.0.activos.lock().unwrap().remove(&id);
                             e.0.servidos.lock().unwrap().remove(&id);
                             e.revocar(id);
@@ -633,8 +681,7 @@ impl Equipo {
                             });
                         }
                     });
-            n0_future::join_all(tareas).await;
-            drop(importado);
+            tokio::join!(importar, n0_future::join_all(tareas));
         });
         Ok(ids)
     }
@@ -705,7 +752,7 @@ impl Equipo {
         };
         conn.close(VarInt::from_u32(codigo), b"");
         // Si el otro no pudo bajar algo y el archivo cambió desde que se leyó, la causa es esa.
-        if r.is_err() && r != Err("cancelado") {
+        if r == Err("red") {
             let cambio = rutas.iter().zip(firmas).any(|((ruta, _), (largo, fecha))| {
                 std::fs::metadata(ruta)
                     .map(|m| m.len() != *largo || m.modified().ok() != *fecha)
@@ -728,16 +775,7 @@ impl Equipo {
         cancelar: &CancellationToken,
     ) -> Result<(), &'static str> {
         let (mut tx, rx) = conn.open_bi().await.map_err(|_| "sin-conexion")?;
-        let lista: Vec<Value> = archivos
-            .iter()
-            .map(|a| json!({"nombre": a.nombre, "tamano": a.tamano, "hash": a.hash.to_hex()}))
-            .collect();
-        let mut oferta =
-            json!({"type": "oferta", "version": 1, "alias": self.0.alias, "archivos": lista});
-        if let Some(g) = grupo {
-            oferta["grupo"] = json!(g);
-        }
-        let bytes = marco::armar(&oferta);
+        let bytes = marco_oferta(&self.0.alias, archivos, grupo);
         if bytes.len() - 4 > marco::MAX_PAR {
             return Err("demasiado-grande");
         }
@@ -802,8 +840,13 @@ impl Equipo {
             tokio::select! {
                 m = lector.recv() => {
                     let fin = m.ok_or("red")?;
-                    if grupo.is_some() && fin["type"] == "avance" {
-                        de_grupo = de_grupo.max(fin["bytes"].as_u64().unwrap_or(0).min(total));
+                    // Cualquier marco es señal de vida: mientras el otro copia al destino o verifica no pide bytes.
+                    // shortcut: un receptor que mande latidos sin bajar retiene el turno hasta que el usuario cancele; si molesta, poner un tope sin bytes nuevos.
+                    quieto = Instant::now();
+                    if fin["type"] == "avance" {
+                        if grupo.is_some() {
+                            de_grupo = de_grupo.max(fin["bytes"].as_u64().unwrap_or(0).min(total));
+                        }
                         continue;
                     }
                     if fin["type"] != "fin" {
@@ -830,7 +873,7 @@ impl Equipo {
                         ultimo = hecho;
                         quieto = Instant::now();
                         self.emitir(json!({"type": "avance", "id": id, "bytes": hecho.min(total), "total": total}));
-                    } else if quieto.elapsed() > INACTIVIDAD {
+                    } else if quieto.elapsed() > self.0.inactividad {
                         return Err("red");
                     }
                 }
@@ -1000,17 +1043,19 @@ impl Equipo {
             // Exportar con Copy deja una segunda copia en el almacén hasta la próxima limpieza.
             // shortcut: «mismo volumen» es la misma raíz de ruta; en Linux siempre lo es y pide el doble aunque sean discos distintos.
             let mismo = destino.components().next() == self.0.almacen.components().next();
+            // El almacén ocupa algo más que los datos (outboard de BLAKE3 ~0,4 % y blobs.db) y su volumen no debe quedar a cero.
+            let margen = total / 64 + (256 << 20);
             let mut comprometido = self.0.comprometido.lock().unwrap();
             for (carpeta, hace_falta) in [
                 (
                     destino.as_path(),
                     if mismo {
-                        total.saturating_mul(2)
+                        total.saturating_mul(2).saturating_add(margen)
                     } else {
                         total
                     },
                 ),
-                (self.0.almacen.as_path(), total),
+                (self.0.almacen.as_path(), total.saturating_add(margen)),
             ] {
                 let libre =
                     fs4::available_space(carpeta).map_err(|e| Fallo("disco", e.to_string()))?;
@@ -1200,14 +1245,16 @@ impl Equipo {
         // Las direcciones del grupo, solo ahora y solo las que no se conocían: se quitan al dejar de compartir.
         let mut anadidas = Vec::new();
         for a in addrs_grupo {
-            if a.id != self.clave() && self.0.memoria.get_endpoint_info(a.id).is_none() {
-                anadidas.push(a.id);
-                self.0.memoria.add_endpoint_info(a);
+            let id = a.id;
+            if self.apuntar_direccion(a) {
+                anadidas.push(id);
             }
         }
         let elegidos: Vec<&Archivo> = indices.iter().map(|&i| &archivos[i]).collect();
+        // Un emisor 0.0.1 no anuncia «latido» y fuera de un grupo daría por roto el envío al recibir un `avance`.
+        let latido = grupo.is_some() || marco["latido"] == true;
         let r = tokio::select! {
-            r = self.recibir_aceptada(id, &conn, &mut tx, &mut rx, &indices, &elegidos, &destino, grupo.as_ref(), &cancelar) => r,
+            r = self.recibir_aceptada(id, &conn, &mut tx, &mut rx, &indices, &elegidos, &destino, grupo.as_ref(), latido, &cancelar) => r,
             _ = conn.closed() => Err(if conn.close_reason().is_some_and(|r| es_cancelado(&r)) { "cancelado" } else { "red" }),
         };
         if grupo.is_some() {
@@ -1219,11 +1266,18 @@ impl Equipo {
             };
             self.compartir_un_rato(id, &elegidos, rato, anadidas).await;
         }
-        if r == Err("cancelado") || cancelar.is_cancelled() {
+        // Cerrar la app no es cancelar: las reservas quedan para reanudar y el otro ve `red`.
+        let cerrando = self.0.cerrar.is_cancelled();
+        if (r == Err("cancelado") || cancelar.is_cancelled()) && !cerrando {
             for a in &elegidos {
                 self.liberar_reservas(a.hash).await;
             }
         }
+        let r = match r {
+            Err("cancelado") if cerrando => Err("red"),
+            Ok(rutas) => Ok(recortar_rutas(rutas)),
+            r => r,
+        };
         drop(recepcion.espacio.take());
         self.0.activos.lock().unwrap().remove(&id);
         let fin = match &r {
@@ -1251,6 +1305,7 @@ impl Equipo {
         elegidos: &[&Archivo],
         destino: &Path,
         grupo: Option<&Grupo>,
+        latido: bool,
         cancelar: &CancellationToken,
     ) -> Result<Vec<String>, &'static str> {
         let de = conn.remote_id();
@@ -1271,33 +1326,32 @@ impl Equipo {
         if self.0.exigir_directa {
             self.esperar_directa(conn, cancelar).await?;
         }
-        let Some(g) = grupo else {
-            return self.bajar(id, de, elegidos, destino, None, cancelar).await;
-        };
-        // Los demás del grupo pueden pedir a este equipo su trozo de estos archivos. No lo que ya tenía entero
-        // antes: si no, quien supiera una huella podría sacársela metiéndose en un grupo.
-        let mut compartibles = Vec::new();
-        for a in elegidos {
-            let entero = self
-                .0
-                .store
-                .remote()
-                .local(a.hash)
-                .await
-                .map(|l| l.is_complete())
-                .unwrap_or(true);
-            if !entero && a.tamano >= grupo::MIN_REPARTO {
-                compartibles.push(*a);
+        if let Some(g) = grupo {
+            // Los demás del grupo pueden pedir a este equipo su trozo de estos archivos. No lo que ya tenía entero
+            // antes: si no, quien supiera una huella podría sacársela metiéndose en un grupo.
+            let mut compartibles = Vec::new();
+            for a in elegidos {
+                let entero = self
+                    .0
+                    .store
+                    .remote()
+                    .local(a.hash)
+                    .await
+                    .map(|l| l.is_complete())
+                    .unwrap_or(true);
+                if !entero && a.tamano >= grupo::MIN_REPARTO {
+                    compartibles.push(*a);
+                }
             }
-        }
-        for (k, m) in g.miembros.iter().enumerate() {
-            if k == g.yo {
-                continue;
-            }
-            self.autorizar(*m, id, compartibles.iter().map(|a| a.hash));
-            let mut trozos = self.0.solo_trozo.lock().unwrap();
-            for a in &compartibles {
-                trozos.insert((id, *m, a.hash), g.trozo(g.yo, a.tamano));
+            for (k, m) in g.miembros.iter().enumerate() {
+                if k == g.yo {
+                    continue;
+                }
+                self.autorizar(*m, id, compartibles.iter().map(|a| a.hash));
+                let mut trozos = self.0.solo_trozo.lock().unwrap();
+                for a in &compartibles {
+                    trozos.insert((id, *m, a.hash), g.trozo(g.yo, a.tamano));
+                }
             }
         }
         let bajada = self.bajar(id, de, elegidos, destino, grupo, cancelar);
@@ -1306,7 +1360,7 @@ impl Equipo {
         loop {
             tokio::select! {
                 r = &mut bajada => return r,
-                _ = reloj.tick() => {
+                _ = reloj.tick(), if latido => {
                     let b = self.0.progreso.lock().unwrap().get(&id).copied().unwrap_or(0);
                     let _ = escribir(tx, &json!({"type": "avance", "bytes": b})).await;
                 }
@@ -1330,6 +1384,36 @@ impl Equipo {
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {}
                 _ = tokio::time::sleep_until(hasta) => return Err("sin-directa"),
                 _ = cancelar.cancelled() => return Err("cancelado"),
+            }
+        }
+    }
+
+    /// Apunta la dirección de otro miembro de un grupo si no se conocía por otra vía. Si devuelve `true`, hay que
+    /// soltarla al dejar de compartir.
+    fn apuntar_direccion(&self, a: EndpointAddr) -> bool {
+        // Con «solo relé» no se apunta ninguna dirección ajena: iroh conectaría al relé que diga el emisor.
+        if self.0.solo_rele || a.id == self.clave() {
+            return false;
+        }
+        let mut dg = self.0.direcciones_grupo.lock().unwrap();
+        if let Some(n) = dg.get_mut(&a.id) {
+            *n += 1;
+        } else if self.0.memoria.get_endpoint_info(a.id).is_none() {
+            dg.insert(a.id, 1);
+            self.0.memoria.add_endpoint_info(a);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn soltar_direccion(&self, k: EndpointId) {
+        let mut dg = self.0.direcciones_grupo.lock().unwrap();
+        if let Some(n) = dg.get_mut(&k) {
+            *n -= 1;
+            if *n == 0 {
+                dg.remove(&k);
+                self.0.memoria.remove_endpoint_info(k);
             }
         }
     }
@@ -1360,7 +1444,7 @@ impl Equipo {
             e.revocar(id);
             e.0.servidos.lock().unwrap().remove(&id);
             for k in anadidas {
-                e.0.memoria.remove_endpoint_info(k);
+                e.soltar_direccion(k);
             }
             drop(etiquetas);
         });
@@ -1379,16 +1463,29 @@ impl Equipo {
         let mut hecho = 0u64;
         let mut rutas = Vec::new();
         let mut ultimo = Instant::now() - AVANCE;
+        // En un grupo lo ya publicado sigue protegido de la limpieza hasta el final, para servirlo a los demás.
+        let mut protecciones = Vec::new();
         for a in archivos {
             let base = nombres::preparar(destino, &a.nombre).map_err(|_| "disco")?;
-            if let Some(ya) = existente(&base, a).map_err(|_| "disco")? {
+            // La huella de un archivo grande tarda: en otro hilo, para que cancelar y el latido sigan vivos.
+            // shortcut: al cancelar, ese hilo acaba de leer el archivo (update_mmap no se interrumpe); leer a trozos mirando una bandera si molesta.
+            let ya = {
+                let (base, a) = (base.clone(), (*a).clone());
+                let tarea = tokio::task::spawn_blocking(move || existente(&base, &a));
+                tokio::select! {
+                    r = tarea => r.map_err(|_| "disco")?.map_err(|_| "disco")?,
+                    // Cancelado a media huella: sigue como si no existiera y la bajada corta en el acto por el camino de siempre.
+                    _ = cancelar.cancelled() => None,
+                }
+            };
+            if let Some(ya) = ya {
                 self.liberar_reservas(a.hash).await;
                 hecho += a.tamano;
                 rutas.push(ya.to_string_lossy().into_owned());
                 continue;
             }
             // La reserva protege lo bajado de la limpieza: si se corta la red, la próxima oferta igual reanuda.
-            let _proteccion = self
+            let proteccion = self
                 .0
                 .store
                 .tags()
@@ -1412,7 +1509,7 @@ impl Equipo {
                         .await
                 }
             };
-            if matches!(r, Err("cancelado" | "tamano")) {
+            if r == Err("tamano") || (r == Err("cancelado") && !self.0.cerrar.is_cancelled()) {
                 self.liberar_reservas(a.hash).await;
             }
             r.map_err(|e| if e == "tamano" { "red" } else { e })?;
@@ -1436,6 +1533,9 @@ impl Equipo {
                 .publicar(destino, &a.nombre, ruta)
                 .map_err(|_| "disco")?;
             self.liberar_reservas(a.hash).await;
+            if grupo.is_some() {
+                protecciones.push(proteccion);
+            }
             hecho += a.tamano;
             rutas.push(ruta.to_string_lossy().into_owned());
         }
@@ -1552,7 +1652,7 @@ impl Equipo {
                     let alias = endpoint_info
                         .data
                         .user_data()
-                        .map(|u| u.to_string())
+                        .and_then(|u| alias_limpio(u.as_ref()))
                         .unwrap_or_else(|| id.fmt_short().to_string());
                     let nuevo = self.0.cercanos.lock().unwrap().insert(id, alias.clone())
                         != Some(alias.clone());
@@ -1666,6 +1766,27 @@ struct Temporal(PathBuf);
 impl Temporal {
     fn crear(padre: &Path, id: u64) -> std::io::Result<(Self, std::fs::File)> {
         static SECUENCIA: AtomicU64 = AtomicU64::new(0);
+        // Los temporales de un proceso que murió a mitad no los borra nadie más; 24 h evita tocar los de otro perfil en uso.
+        for e in std::fs::read_dir(padre).into_iter().flatten().flatten() {
+            let nombre = e.file_name();
+            let propio = nombre
+                .to_string_lossy()
+                .strip_prefix(".beamline-")
+                .and_then(|r| r.strip_suffix(".beamline-parte"))
+                .and_then(|r| r.split_once('-'))
+                .is_some_and(|(a, b)| a.parse::<u64>().is_ok() && b.parse::<u64>().is_ok());
+            let viejo = || {
+                e.metadata()
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|d| d > Duration::from_secs(86_400))
+            };
+            if propio && viejo() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
         loop {
             let n = SECUENCIA.fetch_add(1, Ordering::Relaxed);
             let ruta = padre.join(format!(".beamline-{id}-{n}.beamline-parte"));
@@ -1708,8 +1829,15 @@ fn publicar_sin_pisar(origen: &Path, destino: &Path) -> std::io::Result<()> {
     unsafe extern "system" {
         fn MoveFileExW(origen: *const u16, destino: *const u16, flags: u32) -> i32;
     }
-    let origen: Vec<u16> = origen.as_os_str().encode_wide().chain(Some(0)).collect();
-    let destino: Vec<u16> = destino.as_os_str().encode_wide().chain(Some(0)).collect();
+    // MoveFileExW no convierte rutas largas como std: se le pasan ya como \\?\ (la carpeta existe, la creó `preparar`).
+    let larga = |p: &Path| -> std::io::Result<Vec<u16>> {
+        let nombre = p.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let padre = p.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let r = padre.canonicalize()?.join(nombre);
+        Ok(r.as_os_str().encode_wide().chain(Some(0)).collect())
+    };
+    let origen = larga(origen)?;
+    let destino = larga(destino)?;
     // Rutas terminadas en cero y sin MOVEFILE_REPLACE_EXISTING, también en FAT/exFAT.
     if unsafe { MoveFileExW(origen.as_ptr(), destino.as_ptr(), 0) } != 0 {
         Ok(())
@@ -1775,6 +1903,49 @@ fn es_cancelado(r: &iroh::endpoint::ConnectionError) -> bool {
     matches!(r, iroh::endpoint::ConnectionError::ApplicationClosed(c) if c.error_code == VarInt::from_u32(cierre::CANCELADO))
 }
 
+/// Alias de un par, apto para pintarlo: sin controles ni marcas de dirección, recortado y de 1 a 64 caracteres.
+fn alias_limpio(a: &str) -> Option<String> {
+    let a: String = a
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{061C}' | '\u{200B}' | '\u{200C}' | '\u{200E}' | '\u{200F}'
+                    | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+        })
+        .collect();
+    let a: String = a.trim().chars().take(64).collect();
+    (!a.is_empty()).then_some(a)
+}
+
+/// El marco `oferta` que va al otro equipo. «latido»: este emisor admite `avance` del receptor también sin grupo.
+fn marco_oferta(alias: &str, archivos: &[Archivo], grupo: Option<&[String]>) -> Vec<u8> {
+    let lista: Vec<Value> = archivos
+        .iter()
+        .map(|a| json!({"nombre": a.nombre, "tamano": a.tamano, "hash": a.hash.to_hex()}))
+        .collect();
+    let mut oferta =
+        json!({"type": "oferta", "version": 1, "alias": alias, "archivos": lista, "latido": true});
+    if let Some(g) = grupo {
+        oferta["grupo"] = json!(g);
+    }
+    marco::armar(&oferta)
+}
+
+/// Las rutas de un `fin` tienen que caber, con el evento, en un marco hacia la app.
+/// shortcut: si no caben, el `fin` sale sin las últimas (la app solo enseña la primera); paginarlas si hicieran falta todas.
+fn recortar_rutas(mut rutas: Vec<String>) -> Vec<String> {
+    let mut peso = 0;
+    let caben = rutas
+        .iter()
+        .take_while(|r| {
+            peso += serde_json::to_vec(r).map_or(0, |b| b.len()) + 1;
+            peso <= MAX_BYTES_RECIBIR
+        })
+        .count();
+    rutas.truncate(caben);
+    rutas
+}
+
 /// Valida un marco `oferta`. Una versión desconocida da una lista vacía (se contesta `version`).
 fn leer_oferta(m: &Value) -> Option<(String, Vec<Archivo>)> {
     if m["type"] != "oferta" {
@@ -1783,10 +1954,7 @@ fn leer_oferta(m: &Value) -> Option<(String, Vec<Archivo>)> {
     if m["version"] != 1 {
         return Some((String::new(), Vec::new()));
     }
-    let alias = m["alias"]
-        .as_str()
-        .filter(|a| !a.is_empty() && a.chars().count() <= 64)?
-        .to_string();
+    let alias = alias_limpio(m["alias"].as_str().filter(|a| a.chars().count() <= 64)?)?;
     let lista = m["archivos"]
         .as_array()
         .filter(|l| (1..=MAX_ARCHIVOS).contains(&l.len()))?;

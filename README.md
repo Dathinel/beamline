@@ -20,9 +20,9 @@ Linux (Uno sobre X11, Native AOT; glibc 2.34 o más nuevo, como Ubuntu 22.04 o D
 
 ```powershell
 . build\entorno.ps1
-cd red; cargo test            # núcleo en Rust
+cd red; cargo test; cd ..     # núcleo en Rust
 dotnet test BeamLine.slnx     # cliente en C#, con procesos reales
-powershell -File build\app.ps1 -Autoprueba
+powershell -NoProfile -ExecutionPolicy Bypass -File build\app.ps1 -Autoprueba
 ```
 
 ## Cifras

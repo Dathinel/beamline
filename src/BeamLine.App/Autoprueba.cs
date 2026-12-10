@@ -19,6 +19,10 @@ internal static class Autoprueba
         string dir = Path.Combine(a.Datos, "probador");
         try
         {
+            // 0. Lo que no necesita red ni ventana.
+            List<string> mal = Sueltas(dir);
+            lineas.Add($"comprobaciones sin red: {(mal.Count == 0 ? "ok" : "fallo en " + string.Join(", ", mal))}");
+
             Beam app = v.Red ?? throw new InvalidOperationException("la app no abrió su red");
             TaskCompletionSource<Fin> finProbador = new(TaskCreationOptions.RunContinuationsAsynchronously);
             await using Beam probador = await Beam.AbrirAsync(Path.Combine(AppContext.BaseDirectory, Plataforma.Red),
@@ -87,7 +91,7 @@ internal static class Autoprueba
             string carpetaApp = v.AjustesActuales.Carpeta;
             bool dialogoOk = f4.Ok && File.Exists(Path.Combine(carpetaApp, "dos.txt")) && !File.Exists(Path.Combine(carpetaApp, "uno.txt"));
             lineas.Add($"diálogo de oferta (desmarcar uno y aceptar): {(dialogoOk ? "ok" : "fallo " + f4.Error)}");
-            ok = idaOk && vueltaOk && dosOk && dialogoOk;
+            ok = mal.Count == 0 && idaOk && vueltaOk && dosOk && dialogoOk;
         }
 #pragma warning disable CA1031 // la autoprueba deja cualquier fallo escrito
         catch (Exception ex)
@@ -96,10 +100,53 @@ internal static class Autoprueba
             lineas.Add("excepción: " + ex);
         }
         lineas.Insert(0, $"{(ok ? "ok" : "fallo")} en {reloj.ElapsedMilliseconds} ms");
-        await File.WriteAllLinesAsync(a.Autoprueba!, lineas);
+        try
+        {
+            await File.WriteAllLinesAsync(a.Autoprueba!, lineas);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ok = false; // sin salida escrita, al menos cierra con 1 en vez de quedarse abierta
+        }
         v.Close();
         try { Directory.Delete(a.Datos, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         Environment.Exit(ok ? 0 : 1);
+    }
+
+    /// <summary>Textos, ajustes dañados, nombres repetidos y filas atascadas. Devuelve lo que falle.</summary>
+    private static List<string> Sueltas(string dir)
+    {
+        List<string> mal = [];
+        void Es(bool bien, string que)
+        {
+            if (!bien) mal.Add(que);
+        }
+
+        Directory.CreateDirectory(Path.Combine(dir, "a"));
+        Directory.CreateDirectory(Path.Combine(dir, "b"));
+        Es(Texto.Tamano(1536) == "1,5 KB" && Texto.Tamano(9L << 28) == "2,25 GB" && Texto.Tamano(1024) == "1 KB", "tamaños con coma");
+        Es(Texto.Error("codigo-nuevo") == "Falló (codigo-nuevo)" && !Texto.Error("demasiado-grande").Contains('-'), "errores sin el código desnudo");
+        Es(Texto.Carpeta($" \"{dir}\" ") == dir && Texto.Carpeta("Recibido") is null && Texto.Carpeta("") is null, "carpeta de Ajustes");
+
+        string json = Path.Combine(dir, "nulos.json");
+        File.WriteAllText(json, """{"alias":null,"carpeta":null,"rele":null,"equipos":[null,{"clave":null},{"clave":"abc","alias":null}]}""");
+        Ajustes a = Ajustes.Cargar(json);
+        Es(a.Alias == Environment.MachineName && a.Rele == "n0" && a.Carpeta.Length > 0 && a.Equipos is [{ Clave: "abc", Alias: "" }], "ajustes con nulos");
+        File.WriteAllText(json, """{"equipos":null}""");
+        Es(Ajustes.Cargar(json).Equipos.Count == 0, "ajustes sin equipos");
+
+        string uno = Path.Combine(dir, "a", "foto.jpg"), otro = Path.Combine(dir, "b", "FOTO.jpg");
+        File.WriteAllText(uno, "1");
+        File.WriteAllText(otro, "2");
+        Es(MainWindow.Reunir([uno, otro]).Error?.Contains("«FOTO.jpg»") == true, "nombre repetido");
+
+        DateTime ahora = DateTime.UtcNow;
+        const string estado = "1 GB de 2 GB · 50 MB/s · quedan 3 s";
+        Transferencia parada = new(1, false, "", 0) { Estado = estado, Ritmo = 50e6, CuandoAntes = ahora.AddSeconds(-6) };
+        Transferencia viva = new(2, false, "", 0) { Estado = estado, Ritmo = 50e6, CuandoAntes = ahora.AddSeconds(-2) };
+        MainWindow.MarcarAtascadas([parada, viva], ahora);
+        Es(parada is { Estado: "1 GB de 2 GB · sin avance", Ritmo: 0 } && parada.CuandoAntes == default && viva.Estado == estado && viva.Ritmo > 0, "fila atascada");
+        return mal;
     }
 
     private static async Task<Fin> Esperar(Task<Fin> t, string que) =>

@@ -101,7 +101,8 @@
                 </StackPanel>
 
                 <ListView x:Name="ListaDestinos" Grid.Row="2" SelectionMode="Multiple" Margin="-12,0"
-                          ItemsSource="{x:Bind Destinos}" SelectionChanged="ListaDestinos_SelectionChanged">
+                          ItemsSource="{x:Bind Destinos}" SelectionChanged="ListaDestinos_SelectionChanged"
+                          ContextRequested="ListaDestinos_ContextRequested">
                     <ListView.ItemTemplate>
                         <DataTemplate x:DataType="local:Destino">
                             <Grid Padding="0,8" ColumnSpacing="12" Background="Transparent">
@@ -135,8 +136,7 @@
                 </ListView>
                 <StackPanel x:Name="SinEquipos" Grid.Row="2" Spacing="10" VerticalAlignment="Center" Padding="8">
                     <FontIcon Glyph="&#xE701;" FontSize="32" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
-                    <TextBlock TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                               Text="Buscando equipos… Los de tu red aparecen solos al abrir BeamLine en ellos. Para uno de fuera, pega su ticket abajo." />
+                    <TextBlock x:Name="TextoSinEquipos" TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 </StackPanel>
 
                 <StackPanel Grid.Row="3" Spacing="8">

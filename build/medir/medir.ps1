@@ -3,7 +3,8 @@
 # Uso: powershell -NoProfile -ExecutionPolicy Bypass -File build\medir\medir.ps1 [-Escenarios A,B,...] [-MiB 1024]
 # Antes: imagen «beamline-medir» (Dockerfile de aquí) y «medir» compilado en el volumen beamline-target (ver docs\medir-entre-pc.md).
 param([string[]]$Escenarios = @('A', 'B', 'C', 'D', 'E', 'F', 'G'), [int]$MiB = 1024)
-$ErrorActionPreference = 'Stop'
+# Continue: con Stop, Windows PowerShell 5.1 convierte en error terminante cualquier stderr redirigido de docker (p. ej. la red que ya existe).
+$ErrorActionPreference = 'Continue'
 $Red = 'beamline-medir'
 $Bin = '/target/release/examples/medir'
 

@@ -136,11 +136,11 @@ public sealed class Beam : IAsyncDisposable
     /// Lista para <see cref="OfrecerAsync"/> con todos los archivos de <paramref name="carpeta"/>, nombrados
     /// «carpeta/sub/archivo». Salta enlaces simbólicos y carpetas vacías.
     /// </summary>
-    public static IReadOnlyList<ArchivoAEnviar> DeCarpeta(string carpeta)
+    public static IReadOnlyList<ArchivoAEnviar> DeCarpeta(string carpeta, int max = int.MaxValue)
     {
         DirectoryInfo raiz = new(Path.GetFullPath(carpeta));
         if (raiz.Parent is null)
-            throw new ArgumentException("No se puede enviar una unidad entera; elige una carpeta.", nameof(carpeta));
+            throw new ArgumentException("No se puede enviar una unidad entera; elige una carpeta."); // sin nombre de parámetro: .NET lo añadiría en inglés al texto que ve el usuario
         string prefijo = raiz.Name;
         List<ArchivoAEnviar> lista = [];
         EnumerationOptions op = new() { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true };
@@ -148,6 +148,7 @@ public sealed class Beam : IAsyncDisposable
         {
             string relativa = Path.GetRelativePath(raiz.FullName, f.FullName).Replace('\\', '/');
             lista.Add(new ArchivoAEnviar(f.FullName, prefijo + "/" + relativa));
+            if (lista.Count >= max) break; // quien llama ya va a rechazarla por tamaño: no hace falta recorrer el resto del árbol
         }
         lista.Sort((x, y) => string.CompareOrdinal(x.Nombre, y.Nombre));
         return lista;
@@ -233,6 +234,9 @@ public sealed class Beam : IAsyncDisposable
     private async Task<JsonElement> LlamarSinTurnoAsync(string funcion, JsonObject? p, CancellationToken ct)
     {
         JsonElement? parametros = p is null ? null : JsonSerializer.SerializeToElement(p, BeamJson.Default.JsonObject);
+        // Sale todo escapado a ASCII: los caracteres del texto crudo son sus bytes. El margen es para el sobre del invoke.
+        if (parametros?.GetRawText().Length > ProtocolVersion.MaxFrameBytes - 4096)
+            throw new BeamException("demasiado-grande", "Son demasiados archivos o rutas demasiado largas para un solo envío; envíalos en varias veces.");
         try
         {
             ModuleResult r = await _proceso.Client.InvokeAsync(funcion, parametros, cancellationToken: ct).ConfigureAwait(false);
@@ -268,7 +272,7 @@ public sealed class Beam : IAsyncDisposable
         {
             await _proceso.DisposeAsync().ConfigureAwait(false);
             _fin.Dispose();
-            _turno.Dispose();
+            // _turno no se desecha: una llamada tardía debe llegar a «sin-red», no a ObjectDisposedException
         }
     }
 
@@ -285,7 +289,7 @@ public sealed class Beam : IAsyncDisposable
             return d.RootElement.TryGetProperty("id", out JsonElement id) && id.ValueKind == JsonValueKind.String
                 && id.GetString() is { Length: 64 } clave && clave.All(Uri.IsHexDigit) ? clave.ToLowerInvariant() : null;
         }
-        catch (Exception ex) when (ex is FormatException or JsonException)
+        catch (Exception ex) when (ex is FormatException or JsonException or InvalidOperationException)
         {
             return null;
         }

@@ -1,5 +1,5 @@
 # Deja dotnet y cargo en esta sesión de PowerShell: . build\entorno.ps1
-# shortcut: usa el .entorno de la copia de trabajo de Sala (D:\...\Sala\.entorno); un preparar-entorno.ps1 propio llega con la CI, cuando haya remoto.
+# shortcut: usa el .entorno de la copia de trabajo de Sala (..\Sala\.entorno, junto a BeamLine); un preparar-entorno.ps1 propio llega con la CI.
 $Entorno = if ($env:BEAMLINE_ENTORNO) { $env:BEAMLINE_ENTORNO } else { Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'Sala\.entorno' }
 $S = [System.IO.Path]::PathSeparator
 $env:DOTNET_ROOT = Join-Path $Entorno 'dotnet'

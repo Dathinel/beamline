@@ -2,7 +2,10 @@
 //! resto de los otros receptores, así el emisor sube cada byte más o menos una vez.
 
 use super::*;
-use iroh_blobs::protocol::{ChunkRanges, ChunkRangesExt, GetRequest, ObserveRequest, RangeSpec};
+use iroh_blobs::{
+    api::proto::Bitfield,
+    protocol::{ChunkRanges, ChunkRangesExt, GetRequest, ObserveRequest, RangeSpec},
+};
 
 /// Como mucho tantos receptores en un envío a varios.
 pub const MAX_GRUPO: usize = 8;
@@ -25,6 +28,8 @@ const BLOQUE: u64 = 16;
 pub struct Grupo {
     pub miembros: Vec<EndpointId>,
     pub yo: usize,
+    /// Miembros a los que no se llegó o que no sirvieron su trozo: en los demás archivos se pide ya al emisor.
+    pub descartados: Mutex<HashSet<EndpointId>>,
 }
 
 impl Grupo {
@@ -53,7 +58,15 @@ impl Grupo {
             return Err(());
         }
         let yo = miembros.iter().position(|m| *m == yo).ok_or(())?;
-        Ok(Some((Grupo { miembros, yo }, addrs)))
+        let descartados = Mutex::default();
+        Ok(Some((
+            Grupo {
+                miembros,
+                yo,
+                descartados,
+            },
+            addrs,
+        )))
     }
 
     /// El trozo `k` de un blob de `tamano` bytes, en chunks de 1 KiB alineados a bloques. El último acaba justo en
@@ -100,16 +113,30 @@ impl Equipo {
                     return self.bajar_rango(a.hash, rango, vec![de], None, senal).await;
                 }
                 let par = grupo.miembros[k];
-                if self.esperar_trozo(par, a.hash, &rango, senal).await {
-                    // Con tope: un par que sirve a goteo no frena; lo que no dio, lo da el emisor.
-                    let bytes = a.tamano.div_ceil(grupo.miembros.len() as u64);
-                    let tope = ESPERA_TROZO.max(Duration::from_secs(bytes / RITMO_MINIMO));
-                    if self
-                        .bajar_rango(a.hash, rango.clone(), vec![par], Some(tope), senal)
-                        .await
-                        .is_ok()
-                    {
-                        return Ok(());
+                let descartado = grupo.descartados.lock().unwrap().contains(&par);
+                let listo = if descartado {
+                    Some(false)
+                } else {
+                    self.esperar_trozo(par, a.hash, &rango, senal).await
+                };
+                // Con tope: un par que sirve a goteo no frena; lo que no dio, lo da el emisor.
+                let bytes = a.tamano.div_ceil(grupo.miembros.len() as u64);
+                let tope = ESPERA_TROZO.max(Duration::from_secs(bytes / RITMO_MINIMO));
+                match listo {
+                    Some(true) => {
+                        if self
+                            .bajar_rango(a.hash, rango.clone(), vec![par], Some(tope), senal)
+                            .await
+                            .is_ok()
+                        {
+                            return Ok(());
+                        }
+                        grupo.descartados.lock().unwrap().insert(par);
+                    }
+                    // No tener el trozo a tiempo no descarta: pudo saltarse este archivo por tenerlo ya.
+                    Some(false) => {}
+                    None => {
+                        grupo.descartados.lock().unwrap().insert(par);
                     }
                 }
                 self.bajar_rango(a.hash, rango, vec![de], None, senal).await
@@ -202,26 +229,26 @@ impl Equipo {
     }
 
     /// Mira con `observe` si `par` ya tiene `rango`. Lo da por perdido si se niega (no aceptó), se va, no tiene nada
-    /// en un rato, deja de avanzar o, con el relé de n0, no se llega a él directo.
+    /// en un rato, deja de avanzar, tarda demasiado o, con el relé de n0, no se llega a él directo. `None` si ni
+    /// siquiera se pudo conectar con él.
     async fn esperar_trozo(
         &self,
         par: EndpointId,
         hash: Hash,
         rango: &ChunkRanges,
         senal: &Senal,
-    ) -> bool {
+    ) -> Option<bool> {
         let ep = self.0.router.endpoint();
-        let Ok(Ok(conn)) =
-            tokio::time::timeout(ESPERA_CONEXION, ep.connect(par, iroh_blobs::ALPN)).await
-        else {
-            return false;
-        };
+        let conn = tokio::time::timeout(ESPERA_CONEXION, ep.connect(par, iroh_blobs::ALPN))
+            .await
+            .ok()?
+            .ok()?;
         if self.0.exigir_directa {
             // shortcut: se mira esta conexión; la del descargador va al mismo par por el mismo socket.
             let hasta = tokio::time::Instant::now() + ESPERA_DIRECTA_PAR;
             while !conn.paths().iter().any(|p| p.is_selected() && p.is_ip()) {
                 if tokio::time::Instant::now() >= hasta {
-                    return false;
+                    return Some(false);
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -231,25 +258,36 @@ impl Equipo {
             ranges: RangeSpec::new(rango.clone()),
         };
         let s = self.0.store.remote().observe(conn, pedido);
-        tokio::pin!(s);
-        let mut tiene = ChunkRanges::empty();
-        let primero = tokio::time::Instant::now() + ESPERA_PRIMERO;
-        loop {
-            let espera = if tiene.is_empty() {
-                primero.saturating_duration_since(tokio::time::Instant::now())
-            } else {
-                ESPERA_TROZO
-            };
-            match tokio::time::timeout(espera, s.next()).await {
-                Ok(Some(Ok(b))) => {
-                    tiene |= b.ranges;
+        Some(esperar_bitfields(s, rango, senal).await)
+    }
+}
+
+/// Sigue los avisos de `observe` hasta que el par tiene `rango` entero. La espera y la señal solo se renuevan si el
+/// par avanza de verdad, y el total queda por debajo de la inactividad del emisor: un par lento u hostil no puede
+/// tener parado a este equipo hasta que el emisor dé su envío por perdido.
+async fn esperar_bitfields(
+    s: impl n0_future::Stream<Item = std::io::Result<Bitfield>>,
+    rango: &ChunkRanges,
+    senal: &Senal,
+) -> bool {
+    tokio::pin!(s);
+    let tope = tokio::time::Instant::now() + INACTIVIDAD / 2;
+    let mut hasta = tokio::time::Instant::now() + ESPERA_PRIMERO;
+    let mut tiene = ChunkRanges::empty();
+    loop {
+        match tokio::time::timeout_at(hasta.min(tope), s.next()).await {
+            Ok(Some(Ok(b))) => {
+                let nuevo = (rango.clone() & b.ranges) | tiene.clone();
+                if nuevo != tiene {
+                    tiene = nuevo;
                     senal.hay();
-                    if (rango.clone() & tiene.clone()) == *rango {
-                        return true;
-                    }
+                    hasta = tokio::time::Instant::now() + ESPERA_TROZO;
                 }
-                _ => return false,
+                if tiene == *rango {
+                    return true;
+                }
             }
+            _ => return false,
         }
     }
 }
@@ -272,6 +310,7 @@ mod pruebas {
             let g = Grupo {
                 miembros: (0..n).map(|_| clave()).collect(),
                 yo: 0,
+                descartados: Mutex::default(),
             };
             for tamano in [
                 1u64,
@@ -295,6 +334,46 @@ mod pruebas {
                 assert_eq!(todo, ChunkRanges::chunks(0..fin), "{n}/{tamano}");
             }
         }
+    }
+
+    /// Un par que manda ya, y después cada 29 s, lo que diga `aviso(i)`, sin acabar nunca.
+    fn cada_29_s(
+        aviso: impl Fn(u64) -> ChunkRanges,
+    ) -> impl n0_future::Stream<Item = std::io::Result<Bitfield>> {
+        n0_future::stream::unfold(0u64, move |i| {
+            let b = Bitfield::new(aviso(i), 1 << 40);
+            async move {
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_secs(29)).await;
+                }
+                Some((Ok(b), i + 1))
+            }
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_par_que_no_avanza_o_tarda_demasiado_no_retiene_el_trozo() {
+        let inicio = tokio::time::Instant::now();
+        // Repite el mismo aviso parcial: se le deja a los 30 s del primero y la señal solo cuenta ese.
+        let senal = Senal::default();
+        let rango = ChunkRanges::chunks(0..32);
+        assert!(
+            !esperar_bitfields(cada_29_s(|_| ChunkRanges::chunks(0..16)), &rango, &senal).await
+        );
+        assert_eq!(inicio.elapsed(), ESPERA_TROZO);
+        assert_eq!(senal.0.load(Ordering::Relaxed), 1);
+
+        // Avanza un poco cada vez pero no acaba: se le deja a la mitad de la inactividad del emisor.
+        let inicio = tokio::time::Instant::now();
+        let rango = ChunkRanges::chunks(0..1 << 20);
+        assert!(
+            !esperar_bitfields(cada_29_s(|i| ChunkRanges::chunks(0..i + 1)), &rango, &senal).await
+        );
+        assert_eq!(inicio.elapsed(), INACTIVIDAD / 2);
+
+        // Y el que sí lo tiene entero se acepta al primer aviso.
+        let rango = ChunkRanges::chunks(0..32);
+        assert!(esperar_bitfields(cada_29_s(|_| ChunkRanges::chunks(0..32)), &rango, &senal).await);
     }
 
     #[test]

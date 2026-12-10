@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using BeamLine.Nucleo;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -25,8 +26,11 @@ public sealed partial class MainWindow : Window
     // Eventos de un id cuya fila aún no existe (el envío vuelve de «ofrecer» después de que llegue su respuesta).
     private readonly Dictionary<long, List<object>> _sinFila = [];
     private Beam? _beam;
+    // Con qué se abrió la red en marcha: los ajustes pueden haber cambiado sin reabrirla.
+    private (string Rele, bool SoloRele) _redAbierta = ("n0", false);
     private ContentDialog? _dialogo;
     private bool _hayDialogo;
+    private bool _cierreConfirmado;
     private long _ofertaEnDialogo = -1;
 
     public ObservableCollection<Destino> Destinos { get; } = [];
@@ -62,8 +66,9 @@ public sealed partial class MainWindow : Window
 
         _reloj = _hilo.CreateTimer();
         _reloj.Interval = TimeSpan.FromSeconds(5);
-        _reloj.Tick += async (_, _) => await RefrescarEstadoAsync();
+        _reloj.Tick += async (_, _) => { MarcarAtascadas(Transferencias, DateTime.UtcNow); await RefrescarEstadoAsync(); };
         Closed += (_, _) => CerrarAsync().AsTask().Wait(TimeSpan.FromSeconds(3)); // beamline-red muere solo si muere la app
+        if (arranque.Autoprueba is null) AppWindow.Closing += (_, a) => a.Cancel = AlIntentarCerrar();
         ActualizarZona();
         _ = IniciarAsync();
     }
@@ -82,11 +87,12 @@ public sealed partial class MainWindow : Window
         MisIniciales.Text = Texto.Iniciales(_ajustes.Alias);
         Estado("Conectando…", Amarillo);
         bool autoprueba = _arranque.Autoprueba is not null;
+        (string Rele, bool SoloRele) abierta = (_ajustes.Rele, _ajustes.SoloRele && EsUrl(_ajustes.Rele));
         try
         {
             Beam b = await Beam.AbrirAsync(Path.Combine(AppContext.BaseDirectory, Plataforma.Red),
                 new OpcionesEquipo(_identidad, _ajustes.Alias, Path.Combine(_arranque.Datos, "almacen"),
-                    new OpcionesRed(_ajustes.Rele, _ajustes.SoloRele && EsUrl(_ajustes.Rele), Mdns: !autoprueba,
+                    new OpcionesRed(abierta.Rele, abierta.SoloRele, Mdns: !autoprueba,
                         LimiteSubida: _ajustes.LimiteSubidaMBs > 0 ? (long)(_ajustes.LimiteSubidaMBs * (1 << 20)) : null)), b =>
                 {
                     // Cada evento se aplica solo si su red sigue siendo la actual (tras reabrir desde Ajustes, los ids empiezan de nuevo).
@@ -97,10 +103,11 @@ public sealed partial class MainWindow : Window
                     b.Avanzo += a => En(() => AlEvento(a.Id, a));
                     b.Termino += f => En(() => AlEvento(f.Id, f));
                     b.CercanoCambio += c => En(() => AlCambiarCercano(c));
-                    b.Caido += e => En(() => { Estado("La red se detuvo: " + e.Message, Rojo); Avisar("Cierra y vuelve a abrir BeamLine.", InfoBarSeverity.Error); });
+                    b.Caido += _ => En(() => AlCaer(b));
                     b.ManejadorFallo += e => Debug.WriteLine(e);
                 });
             _beam = b;
+            _redAbierta = abierta;
             _reloj.Start();
             await RefrescarEstadoAsync();
         }
@@ -124,9 +131,9 @@ public sealed partial class MainWindow : Window
                 if (Destinos.FirstOrDefault(d => d.Clave == c.Clave) is not { Cercano: true } d || d.Alias != c.Alias) AlCambiarCercano(c);
             foreach (Destino d in Destinos.Where(d => d.Cercano && e.Cercanos.All(c => c.Clave != d.Clave)).ToList())
                 AlCambiarCercano(new Cercano(d.Clave, d.Alias, false));
-            if (_ajustes.Rele == "ninguno") Estado("Sin relé: tu red y tickets con dirección directa", Verde);
+            if (_redAbierta.Rele == "ninguno") Estado("Sin relé: tu red y tickets con dirección directa", Verde);
             else if (!e.ReleConectado) Estado("Solo tu red (sin conexión con el relé)", Amarillo);
-            else Estado(EsUrl(_ajustes.Rele) ? (_ajustes.SoloRele ? "Conectado por tu relé (tu IP queda oculta)" : "Tu red e internet, con tu relé")
+            else Estado(EsUrl(_redAbierta.Rele) ? (_redAbierta.SoloRele ? "Conectado por tu relé (tu IP queda oculta)" : "Tu red e internet, con tu relé")
                 : "Conectado: tu red e internet", Verde);
         }
         catch (BeamException)
@@ -157,6 +164,73 @@ public sealed partial class MainWindow : Window
         if (b is not null) await b.DisposeAsync().ConfigureAwait(false); // sin volver al hilo de la interfaz: Closed espera bloqueándolo
     }
 
+    /// <summary>beamline-red murió: nada de lo que había en curso va a terminar, y la ventana tiene que decirlo.</summary>
+    private void AlCaer(Beam b)
+    {
+        _reloj.Stop();
+        _beam = null;
+        _ = b.DisposeAsync().AsTask(); // suelta el proceso; CerrarAsync ya no lo verá
+        _sinFila.Clear();
+        _pendientes.Clear();
+        if (_dialogo is not null) { _ofertaEnDialogo = -1; _dialogo.Hide(); } // como una oferta retirada: no hay a quién responder
+        foreach (Transferencia t in Transferencias.Where(t => t.Activa))
+        {
+            t.Activa = false;
+            t.Fallo = true;
+            t.Progreso = 100;
+            t.Estado = "Se detuvo la red; si se vuelve a enviar, sigue donde iba";
+        }
+        foreach (Destino d in Destinos.Where(d => d.Cercano).ToList()) AlCambiarCercano(new Cercano(d.Clave, d.Alias, false));
+        Estado("La red se detuvo", Rojo);
+        Avisar("La red se detuvo. Cierra y vuelve a abrir BeamLine.", InfoBarSeverity.Error);
+        ActualizarZona();
+    }
+
+    /// <summary>Devuelve true si el cierre de la ventana debe cancelarse.</summary>
+    private bool AlIntentarCerrar()
+    {
+        if (_cierreConfirmado) return false;
+        if (!Transferencias.Any(t => t.Activa) && _pendientes.Count == 0 && _ofertaEnDialogo == -1) return false;
+        if (_hayDialogo) // solo cabe un ContentDialog a la vez
+        {
+            Avisar("No se cerró BeamLine: hay envíos o recepciones sin terminar. Responde primero al diálogo abierto.", InfoBarSeverity.Warning);
+            return true;
+        }
+        _ = ConfirmarCierreAsync();
+        return true;
+    }
+
+    private async Task ConfirmarCierreAsync()
+    {
+        _hayDialogo = true;
+        ContentDialogResult r;
+        try
+        {
+            r = await new ContentDialog
+            {
+                XamlRoot = Raiz.XamlRoot,
+                Title = "Hay transferencias en curso",
+                Content = "Si cierras BeamLine se cortan. Lo recibido a medias se reanuda si te lo vuelven a enviar.",
+                PrimaryButtonText = "Cerrar y cortarlas",
+                CloseButtonText = "No cerrar",
+                DefaultButton = ContentDialogButton.Close,
+            }.ShowAsync();
+        }
+        finally
+        {
+            _hayDialogo = false;
+        }
+        if (r == ContentDialogResult.Primary)
+        {
+            _cierreConfirmado = true;
+            Close();
+        }
+        else if (_pendientes.Count > 0)
+        {
+            _ = MostrarOfertasAsync(); // ofertas llegadas con la pregunta abierta
+        }
+    }
+
     // ---------- Equipos ----------
 
     private void AlCambiarCercano(Cercano c)
@@ -183,10 +257,13 @@ public sealed partial class MainWindow : Window
     private void ActualizarZona()
     {
         SinEquipos.Visibility = Destinos.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        TextoSinEquipos.Text = _redAbierta.SoloRele
+            ? "Con todo por tu relé no se buscan equipos en tu red. Pega un ticket abajo."
+            : "Buscando equipos… Los de tu red aparecen solos al abrir BeamLine en ellos. Para uno de fuera, pega su ticket abajo.";
         List<Destino> e = Elegidos;
         string? a = e.Count switch
         {
-            0 => Beam.ClaveDeBillete(CajaBillete.Text) is not null ? "el equipo del ticket" : null,
+            0 => Beam.ClaveDeBillete(CajaBillete.Text) is not null ? "quien te dio el ticket" : null,
             1 => e[0].Alias,
             _ => $"{e.Count} equipos a la vez",
         };
@@ -206,6 +283,11 @@ public sealed partial class MainWindow : Window
     {
         string billete = CajaBillete.Text.Trim();
         if (Beam.ClaveDeBillete(billete) is not { } clave) return;
+        if (clave == _beam?.Clave)
+        {
+            Avisar("Ese es el ticket de este equipo.", InfoBarSeverity.Informational);
+            return;
+        }
         Destino? d = Destinos.FirstOrDefault(x => x.Clave == clave);
         if (d is null) Destinos.Add(d = new Destino(clave) { Alias = $"Equipo {Destinos.Count(x => x.Guardado) + 1}" });
         d.Billete = billete;
@@ -214,6 +296,16 @@ public sealed partial class MainWindow : Window
         ListaDestinos.SelectedItems.Clear();
         ListaDestinos.SelectedItems.Add(d);
         GuardarEquipos();
+    }
+
+#pragma warning disable CA1822 // lo engancha el XAML: tiene que ser de instancia
+    private void ListaDestinos_ContextRequested(UIElement sender, Microsoft.UI.Xaml.Input.ContextRequestedEventArgs args)
+#pragma warning restore CA1822
+    {
+        // Con teclado (Mayús+F10) el evento nace en el ListViewItem y no pasa por el Grid de la plantilla, que es quien tiene el menú.
+        if (args.OriginalSource is not ListViewItem { ContentTemplateRoot: FrameworkElement { ContextFlyout: { } menu } } item) return;
+        menu.ShowAt(item);
+        args.Handled = true;
     }
 
     private void Guardar_Click(object sender, RoutedEventArgs e)
@@ -246,10 +338,22 @@ public sealed partial class MainWindow : Window
 
     private void CopiarBillete_Click(object sender, RoutedEventArgs e)
     {
-        if (_beam is null) return;
-        DataPackage p = new();
-        p.SetText(_beam.Billete);
-        Clipboard.SetContent(p);
+        if (_beam is null)
+        {
+            Avisar("Todavía no hay conexión: el ticket se puede copiar cuando termine de conectar.", InfoBarSeverity.Informational);
+            return;
+        }
+        try
+        {
+            DataPackage p = new();
+            p.SetText(_beam.Billete);
+            Clipboard.SetContent(p);
+        }
+        catch (Exception ex) when (ex is COMException or UnauthorizedAccessException)
+        {
+            Avisar("No se pudo copiar: otro programa está usando el portapapeles. Inténtalo otra vez.", InfoBarSeverity.Warning);
+            return;
+        }
         Avisar("Ticket copiado. Quien lo tenga puede ofrecerte archivos; tú decides si los aceptas.", InfoBarSeverity.Success);
     }
 
@@ -257,7 +361,7 @@ public sealed partial class MainWindow : Window
 
     private void Zona_DragOver(object sender, DragEventArgs e)
     {
-        if (e.DataView.Contains(StandardDataFormats.StorageItems) && Objetivo() is not null)
+        if (_beam is not null && e.DataView.Contains(StandardDataFormats.StorageItems) && Objetivo() is not null)
         {
             e.AcceptedOperation = DataPackageOperation.Copy;
             e.DragUIOverride.Caption = "Enviar";
@@ -277,13 +381,28 @@ public sealed partial class MainWindow : Window
     {
         Resaltar(false);
         if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
-        IReadOnlyList<IStorageItem> items = await e.DataView.GetStorageItemsAsync();
-        await EnviarRutasAsync([.. items.Select(i => i.Path).Where(p => !string.IsNullOrEmpty(p))]);
+        // Lo arrastrado desde un zip, un móvil o el correo no tiene ruta en el disco (o ni se deja leer).
+        List<string> rutas = [];
+        try
+        {
+            IReadOnlyList<IStorageItem> items = await e.DataView.GetStorageItemsAsync();
+            rutas = [.. items.Select(i => i.Path).Where(p => !string.IsNullOrEmpty(p))];
+        }
+        catch (Exception ex) when (ex is COMException or UnauthorizedAccessException or InvalidOperationException)
+        {
+        }
+        if (rutas.Count == 0)
+        {
+            Avisar("Eso no se puede enviar desde ahí: cópialo antes a una carpeta.", InfoBarSeverity.Warning);
+            return;
+        }
+        await EnviarRutasAsync(rutas);
     }
 
     private async void ElegirArchivos_Click(object sender, RoutedEventArgs e)
     {
         IReadOnlyList<string> r = await Elegir(() => Plataforma.ElegirArchivosAsync(this), []);
+        r = [.. r.Where(p => !string.IsNullOrEmpty(p))]; // el selector puede devolver elementos sin ruta en el disco
         if (r.Count > 0) await EnviarRutasAsync(r);
     }
 
@@ -305,6 +424,11 @@ public sealed partial class MainWindow : Window
             Avisar(ex.Message, InfoBarSeverity.Warning);
             return nada;
         }
+        catch (COMException)
+        {
+            Avisar("No se pudo abrir el selector. Arrastra los archivos a la ventana.", InfoBarSeverity.Warning);
+            return nada;
+        }
         finally
         {
             ActualizarZona();
@@ -316,7 +440,7 @@ public sealed partial class MainWindow : Window
         List<Destino> e = Elegidos;
         if (e.Count > 0) return [.. e.Select(d => (d.A, d.Alias))];
         string t = CajaBillete.Text.Trim();
-        return Beam.ClaveDeBillete(t) is not null ? [(t, "el equipo del ticket")] : null;
+        return Beam.ClaveDeBillete(t) is not null ? [(t, "quien te dio el ticket")] : null;
     }
 
     internal async Task<IReadOnlyList<long>> EnviarRutasAsync(IReadOnlyList<string> rutas)
@@ -333,10 +457,20 @@ public sealed partial class MainWindow : Window
             return [];
         }
         // Recorrer carpetas y leer tamaños puede tardar (disco lento, miles de archivos): fuera del hilo de la interfaz.
-        (List<ArchivoAEnviar> Lista, long Total, string? Error) r = await Task.Run(() => Reunir(rutas));
+        Task<(List<ArchivoAEnviar> Lista, long Total, string? Error)> reunir = Task.Run(() => Reunir(rutas));
+        const string preparando = "Preparando los archivos…";
+        // Solo si tarda: en un envío corriente el aviso parpadearía.
+        if (await Task.WhenAny(reunir, Task.Delay(500)) != reunir) Avisar(preparando, InfoBarSeverity.Informational);
+        (List<ArchivoAEnviar> Lista, long Total, string? Error) r = await reunir;
+        if (Aviso.Message == preparando) Aviso.IsOpen = false;
         if (r.Error is not null)
         {
             Avisar(r.Error, InfoBarSeverity.Warning);
+            return [];
+        }
+        if (!ReferenceEquals(_beam, beam))
+        {
+            Avisar("La conexión cambió mientras se preparaban los archivos; vuelve a enviarlos.", InfoBarSeverity.Informational);
             return [];
         }
         try
@@ -362,7 +496,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private static (List<ArchivoAEnviar>, long, string?) Reunir(IReadOnlyList<string> rutas)
+    internal static (List<ArchivoAEnviar> Lista, long Total, string? Error) Reunir(IReadOnlyList<string> rutas)
     {
         List<ArchivoAEnviar> lista = [];
         long total = 0;
@@ -370,16 +504,25 @@ public sealed partial class MainWindow : Window
         {
             foreach (string r in rutas)
             {
-                if (Directory.Exists(r)) lista.AddRange(Beam.DeCarpeta(r));
+                if (Directory.Exists(r)) lista.AddRange(Beam.DeCarpeta(r, MaxArchivos + 1 - lista.Count));
                 else lista.Add(new ArchivoAEnviar(r, Path.GetFileName(r)));
                 if (lista.Count > MaxArchivos)
                     return (lista, 0, $"Son más de {MaxArchivos} archivos. Comprímelos o envíalos en varias veces.");
             }
+            // beamline-red rechazaría la oferta entera sin decir cuál sobra (compara sin distinguir mayúsculas).
+            HashSet<string> vistos = new(StringComparer.OrdinalIgnoreCase);
+            foreach (ArchivoAEnviar x in lista)
+                if (!vistos.Add(x.Nombre))
+                    return (lista, 0, $"Hay dos archivos llamados «{x.Nombre}». Envíalos por separado o dentro de su carpeta.");
             foreach (ArchivoAEnviar x in lista) total += new FileInfo(x.Ruta).Length;
         }
-        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
+        catch (ArgumentException ex)
         {
-            return (lista, 0, ex.Message);
+            return (lista, 0, ex.Message); // el texto es de BeamLine (una unidad entera no se envía)
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (lista, 0, "No se pudo leer lo elegido: " + ex.Message);
         }
         return lista.Count == 0 ? (lista, 0, "No hay archivos que enviar (las carpetas vacías no se envían).") : (lista, total, null);
     }
@@ -407,7 +550,8 @@ public sealed partial class MainWindow : Window
             while (_pendientes.TryDequeue(out Oferta? o))
             {
                 ListView archivos = new() { SelectionMode = ListViewSelectionMode.Multiple, MaxHeight = 260 };
-                foreach (ArchivoOfrecido a in o.Archivos) archivos.Items.Add($"{a.Nombre}  ·  {Texto.Tamano(a.Tamano)}");
+                // El tamaño delante: un nombre largo se corta por el final y no debe taparlo.
+                foreach (ArchivoOfrecido a in o.Archivos) archivos.Items.Add($"{Texto.Tamano(a.Tamano)}  ·  {a.Nombre}");
                 // SelectAll y SelectedRanges no existen en Uno (Linux): se marca y se lee por SelectedItems.
                 foreach (object x in archivos.Items) archivos.SelectedItems.Add(x);
                 CheckBox confiar = new() { Content = "Guardar lo suyo sin preguntar a partir de ahora" };
@@ -424,7 +568,7 @@ public sealed partial class MainWindow : Window
                     Content = cuerpo,
                     PrimaryButtonText = "Aceptar",
                     CloseButtonText = "Rechazar",
-                    DefaultButton = ContentDialogButton.Primary,
+                    DefaultButton = ContentDialogButton.None, // el momento lo elige quien envía: un Intro perdido no debe aceptar
                 };
                 _dialogo = dialogo;
                 archivos.SelectionChanged += (_, _) => dialogo.IsPrimaryButtonEnabled = archivos.SelectedItems.Count > 0;
@@ -597,6 +741,18 @@ public sealed partial class MainWindow : Window
         t.Estado = $"{Texto.Tamano(a.Bytes)} de {Texto.Tamano(a.Total)}{ritmoTexto}";
     }
 
+    /// <summary>Sin bytes nuevos no llega ningún «avance»: la velocidad y el «quedan» de hace un rato serían mentira.</summary>
+    internal static void MarcarAtascadas(IEnumerable<Transferencia> filas, DateTime ahora)
+    {
+        foreach (Transferencia t in filas)
+        {
+            if (!t.Activa || t.Ritmo <= 0 || (ahora - t.CuandoAntes).TotalSeconds <= 5) continue;
+            t.Ritmo = 0;
+            t.CuandoAntes = default; // al volver el avance, la medida empieza de cero
+            t.Estado = t.Estado.Split(" · ")[0] + " · sin avance";
+        }
+    }
+
     private static void AlTerminar(Transferencia t, Fin f)
     {
         t.Activa = false;
@@ -648,7 +804,7 @@ public sealed partial class MainWindow : Window
         Propio();
         NumberBox limite = new()
         {
-            Header = "Límite de subida en MiB/s (0, sin límite; como mínimo 0,1)",
+            Header = "Límite de subida en MB/s (0, sin límite; como mínimo 0,1)",
             Value = _ajustes.LimiteSubidaMBs,
             Minimum = 0,
             Maximum = 10_000,
@@ -697,7 +853,19 @@ public sealed partial class MainWindow : Window
             }
             // Por debajo de 0,1 MiB/s un bloque de 16 KiB tardaría tanto que el otro lado daría el envío por perdido.
             double mbs = double.IsNaN(limite.Value) || limite.Value <= 0 ? 0 : Math.Max(0.1, limite.Value);
-            await AplicarAjustesAsync(alias.Text.Trim(), carpeta.Text.Trim(), nuevo, soloRele.IsChecked == true, mbs);
+            // Una carpeta que no vale haría fallar todas las recepciones, también las que se guardan sin preguntar.
+            string? ruta = Texto.Carpeta(carpeta.Text);
+            try
+            {
+                if (ruta is not null) Directory.CreateDirectory(ruta);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                ruta = null;
+            }
+            if (ruta is null && carpeta.Text.Trim().Length > 0)
+                Avisar("Esa carpeta no vale: tiene que ser una ruta completa en la que se pueda escribir. Se deja la anterior.", InfoBarSeverity.Warning);
+            await AplicarAjustesAsync(alias.Text.Trim(), ruta ?? "", nuevo, soloRele.IsChecked == true, mbs);
         }
         if (_pendientes.Count > 0 && !_hayDialogo) _ = MostrarOfertasAsync(); // ofertas llegadas con Ajustes abierto
     }
@@ -724,7 +892,7 @@ public sealed partial class MainWindow : Window
         await AbrirBeamAsync();
     }
 
-    private void Avisar(string texto, InfoBarSeverity nivel)
+    internal void Avisar(string texto, InfoBarSeverity nivel)
     {
         Aviso.Message = texto;
         Aviso.Severity = nivel;

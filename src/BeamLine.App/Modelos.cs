@@ -52,6 +52,9 @@ public sealed partial class Destino(string clave) : Observable
 
     /// <summary>Wifi si está en tu red; estrella si solo está guardado.</summary>
     public string Icono => Cercano ? "" : "";
+
+    /// <summary>Lo que lee el lector de pantalla al llegar a la fila.</summary>
+    public override string ToString() => $"{Alias}, {Detalle}";
 }
 
 /// <summary>Un envío o una recepción, con su avance.</summary>
@@ -86,6 +89,9 @@ public sealed partial class Transferencia(long id, bool entrante, string titulo,
     /// <summary>Lo que abre «Mostrar» en el Explorador al terminar de recibir.</summary>
     public string? Mostrar { get => _mostrar; set { Poner(ref _mostrar, value); Avisar(nameof(PuedeMostrar)); } }
     public bool PuedeMostrar => _mostrar is not null;
+
+    /// <summary>Lo que lee el lector de pantalla al llegar a la fila.</summary>
+    public override string ToString() => $"{Titulo}. {Estado}";
 }
 
 internal static class Texto
@@ -93,10 +99,21 @@ internal static class Texto
     public static string Tamano(long b) => b switch
     {
         < 1024 => $"{b} B",
-        < 1L << 20 => $"{b / 1024.0:0.#} KB",
-        < 1L << 30 => $"{b / (double)(1L << 20):0.#} MB",
-        _ => $"{b / (double)(1L << 30):0.##} GB",
+        < 1L << 20 => $"{Num(b / 1024.0, "0.#")} KB",
+        < 1L << 30 => $"{Num(b / (double)(1L << 20), "0.#")} MB",
+        _ => $"{Num(b / (double)(1L << 30), "0.##")} GB",
     };
+
+    // La app compila sin culturas (InvariantGlobalization): la coma decimal se pone a mano.
+    private static string Num(double v, string formato) =>
+        v.ToString(formato, System.Globalization.CultureInfo.InvariantCulture).Replace('.', ',');
+
+    /// <summary>La carpeta escrita en Ajustes tal como hay que guardarla (sin las comillas de «Copiar como ruta de acceso»), o null si no es una ruta completa.</summary>
+    public static string? Carpeta(string escrita)
+    {
+        string r = escrita.Trim().Trim('"').Trim();
+        return Path.IsPathFullyQualified(r) ? r : null;
+    }
 
     /// <summary>Las cuatro palabras de la clave (Sala), para comparar de viva voz que el equipo es quien dice.</summary>
     public static string Huella(string clave)
@@ -137,7 +154,8 @@ internal static class Texto
         "version" => "El otro equipo usa una versión de BeamLine que no es compatible",
         "cerrado" => "Se cerró BeamLine",
         "sin-directa" => "No se pudo conectar directo con el otro equipo, y por el relé público no se envían archivos. Usad la misma red o un relé propio (Ajustes)",
+        "demasiado-grande" => "Son demasiados archivos o rutas demasiado largas para un solo envío. Envíalos en varias veces o comprímelos",
         null or "" => "Falló",
-        _ => codigo,
+        _ => $"Falló ({codigo})",
     };
 }

@@ -1,6 +1,6 @@
-# Plan: app de envío de archivos entre equipos (nombre por decidir)
+# Plan: BeamLine, app de envío de archivos entre equipos
 
-Estado: aprobado por Daniel el 22-nov (opción B, empezar por la fase 0). Nombre provisional: BeamLine.
+Estado: aprobado por Daniel el 22-nov (opción B, empezar por la fase 0). Nombre: BeamLine (Daniel, 23-nov).
 
 ## Qué es
 
@@ -88,4 +88,4 @@ Enviar archivos y carpetas de cualquier tamaño a uno o varios equipos, en la mi
 - **Relé de n0:** es gratuito, sin cifras publicadas, y n0 lo declara «para desarrollo y pruebas». Cuando los routers no dejan conectar directo, los envíos grandes por internet necesitarán un relé propio, un VPS con los puertos 80 y 443 (unos 4-6 USD al mes, estimación sin verificar). Lo que cuesta de verdad es el tráfico.
 - **Velocidades:** no hay cifras públicas fiables de iroh. Las da la fase 0.
 - **iroh-blobs en 0.x:** se fija la versión exacta y se actualiza a propósito.
-- **Nombre:** «Zipline» es la marca registrada de Zipline International (drones de reparto) y «Skyline» está muy usada. Antes de publicar, hay que buscarlo en `TRADEMARK.md`, como se hizo con Rodaje.
+- **Nombre:** BeamLine, decidido el 23-nov; la búsqueda de marca está en `docs\legal.md`.

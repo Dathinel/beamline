@@ -151,7 +151,7 @@ impl Servicio for Red {
                             .collect::<Option<Vec<_>>>()
                             .ok_or(Fallo(
                                 "invalid-parameters",
-                                "«a» es una clave, un billete o una lista de ellos.".into(),
+                                "«a» es una clave, un ticket o una lista de ellos.".into(),
                             ))?;
                         Ok(json!({"envios": e.ofrecer_varios(&a, archivos)?}))
                     }

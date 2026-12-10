@@ -146,7 +146,27 @@ public sealed class PuntaAPuntaTests : IAsyncLifetime
         await _ana.OfrecerAsync(_beto.Billete, [new ArchivoAEnviar(f, "a.txt")]);
         Oferta o2 = await EsperarAsync<Oferta>(_eventosBeto);
         Assert.NotEqual(o1.Id, o2.Id);
-        Assert.True(fallos >= 2);
+        // el segundo fallo se cuenta después de encolar la oferta: hay que esperarlo
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref fallos) >= 2, TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task Una_lista_que_no_cabe_en_un_mensaje_da_un_error_claro_y_no_corta_la_red()
+    {
+        string nombre = new('ñ', 200);
+        ArchivoAEnviar[] lista = [.. Enumerable.Range(0, 4096).Select(i => new ArchivoAEnviar(Path.Combine(_dir, nombre + i), nombre + i))];
+        BeamException e = await Assert.ThrowsAsync<BeamException>(() => _ana.OfrecerAsync(_beto.Billete, lista));
+        Assert.Equal("demasiado-grande", e.Codigo);
+        Assert.False((await _ana.EstadoAsync()).ReleConectado); // sigue respondiendo
+    }
+
+    [Fact]
+    public async Task Llamar_a_un_equipo_cerrado_da_sin_red()
+    {
+        Beam carla = await AbrirAsync("carla", new ConcurrentQueue<object>());
+        await carla.DisposeAsync();
+        BeamException e = await Assert.ThrowsAsync<BeamException>(() => carla.EstadoAsync());
+        Assert.Equal("sin-red", e.Codigo);
     }
 
     [Fact]
@@ -185,6 +205,10 @@ public sealed class PuntaAPuntaTests : IAsyncLifetime
         Assert.Equal(_beto.Clave, Beam.ClaveDeBillete(_beto.Billete));
         Assert.Null(Beam.ClaveDeBillete("beam1nada"));
         Assert.Null(Beam.ClaveDeBillete(_beto.Clave));
+        Assert.Null(Beam.ClaveDeBillete("beam1MQ"));     // 1
+        Assert.Null(Beam.ClaveDeBillete("beam1W10"));    // []
+        Assert.Null(Beam.ClaveDeBillete("beam1bnVsbA")); // null
+        Assert.Null(Beam.ClaveDeBillete("beam1" + Convert.ToBase64String("{\"id\":\"\\ud800\"}"u8.ToArray()).TrimEnd('=').Replace('+', '-').Replace('/', '_')));
     }
 
     [Fact]
@@ -200,8 +224,11 @@ public sealed class PuntaAPuntaTests : IAsyncLifetime
     }
 
     [Fact]
-    public void No_se_envia_una_unidad_entera() =>
-        Assert.Throws<ArgumentException>(() => Beam.DeCarpeta(Path.GetPathRoot(Path.GetTempPath())!));
+    public void No_se_envia_una_unidad_entera()
+    {
+        ArgumentException ex = Assert.Throws<ArgumentException>(() => Beam.DeCarpeta(Path.GetPathRoot(Path.GetTempPath())!));
+        Assert.Equal("No se puede enviar una unidad entera; elige una carpeta.", ex.Message);
+    }
 
     [Fact]
     public async Task Cancelar_una_oferta_pendiente_la_retira_en_el_otro()

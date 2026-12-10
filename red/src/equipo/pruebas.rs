@@ -18,25 +18,26 @@ impl Drop for Carpeta {
     }
 }
 
+fn config(c: &Carpeta, alias: &str) -> Config {
+    Config {
+        identidad: SecretKey::generate(),
+        alias: alias.into(),
+        almacen: c.0.join(alias),
+        rele: Rele::Ninguno,
+        solo_rele: false,
+        mdns: false,
+        tamano_max: u64::MAX,
+        inseguro: false,
+        limpieza: Duration::from_millis(50),
+        espera_respuesta: Duration::from_secs(10),
+        limite_subida: None,
+    }
+}
+
 async fn equipo(c: &Carpeta, alias: &str, plazo: Duration) -> Equipo {
-    Equipo::abrir_con_plazo(
-        Config {
-            identidad: SecretKey::generate(),
-            alias: alias.into(),
-            almacen: c.0.join(alias),
-            rele: Rele::Ninguno,
-            solo_rele: false,
-            mdns: false,
-            tamano_max: u64::MAX,
-            inseguro: false,
-            limpieza: Duration::from_millis(50),
-            espera_respuesta: Duration::from_secs(10),
-            limite_subida: None,
-        },
-        plazo,
-    )
-    .await
-    .unwrap()
+    Equipo::abrir_con_plazo(config(c, alias), plazo)
+        .await
+        .unwrap()
 }
 
 async fn evento(e: &Equipo, tipo: &str) -> Value {
@@ -520,5 +521,434 @@ async fn reanudar_reutiliza_sufijo_incluso_con_huecos() {
         .unwrap();
     assert_eq!(rutas, [destino.join("a (3).txt").to_string_lossy()]);
     assert_eq!(std::fs::read_dir(destino).unwrap().count(), 2);
+    e.cerrar().await;
+}
+
+/// Un receptor a mano: acepta, no pide ni un byte y manda latidos durante un rato antes de dar el fin.
+#[derive(Debug)]
+struct SoloLatidos(Duration, tokio::sync::mpsc::UnboundedSender<Value>);
+
+impl ProtocolHandler for SoloLatidos {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+        let oferta = marco::leer(&mut rx, marco::MAX_PAR, 28).await.unwrap();
+        self.1.send(oferta).unwrap();
+        let aceptar = json!({"type": "respuesta", "aceptados": [0]});
+        escribir(&mut tx, &aceptar).await.unwrap();
+        marco::leer(&mut rx, 4096, 28).await.unwrap();
+        let hasta = Instant::now() + self.0;
+        while Instant::now() < hasta {
+            let latido = json!({"type": "avance", "bytes": 0});
+            escribir(&mut tx, &latido).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let fin = json!({"type": "fin", "ok": true});
+        escribir(&mut tx, &fin).await.unwrap();
+        conn.closed().await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn el_latido_del_receptor_mantiene_vivo_el_envio() {
+    let c = Carpeta::nueva();
+    let a = equipo(&c, "a", Duration::from_secs(1)).await;
+    let ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let (tx, mut ofertas) = tokio::sync::mpsc::unbounded_channel();
+    // Tres veces el plazo de inactividad del que envía, sin pedirle nada.
+    let router = Router::builder(ep)
+        .accept(ALPN, SoloLatidos(Duration::from_secs(3), tx))
+        .spawn();
+    std::fs::write(c.0.join("a.bin"), b"contenido").unwrap();
+    let id = a
+        .ofrecer(
+            &billete::crear(&router.endpoint().addr()),
+            vec![(c.0.join("a.bin"), "a.bin".into())],
+        )
+        .unwrap();
+    let testigo = a.0.activos.lock().unwrap()[&id].clone();
+    assert_eq!(ofertas.recv().await.unwrap()["latido"], true);
+    let fin = evento(&a, "fin").await;
+    assert_eq!(fin["ok"], true, "{fin}");
+    // Terminado el envío, su testigo queda cancelado: la tarea que vigila «todos cancelados» no se queda colgada.
+    assert!(testigo.is_cancelled());
+    a.cerrar().await;
+    router.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn una_oferta_que_no_cabe_en_un_marco_falla_al_ofrecer() {
+    let c = Carpeta::nueva();
+    let e = equipo(&c, "e", Duration::from_secs(10)).await;
+    let f = c.0.join("f.txt");
+    std::fs::write(&f, b"x").unwrap();
+    let a = SecretKey::generate().public().to_string();
+    let lista = |largo: usize| -> Vec<(PathBuf, String)> {
+        (0..MAX_ARCHIVOS)
+            .map(|i| (f.clone(), format!("{}/{i:04}.txt", "a".repeat(largo))))
+            .collect()
+    };
+    assert_eq!(e.ofrecer(&a, lista(195)).unwrap_err().0, "demasiado-grande");
+    assert!(e.0.activos.lock().unwrap().is_empty());
+    // Los mismos archivos con nombres cortos sí caben.
+    let id = e.ofrecer(&a, lista(11)).unwrap();
+    e.cancelar(id).unwrap();
+    assert_eq!(evento(&e, "fin").await["error"], "cancelado");
+    e.cerrar().await;
+}
+
+#[tokio::test]
+async fn cancelar_un_destino_no_espera_a_las_huellas() {
+    let c = Carpeta::nueva();
+    let e = equipo(&c, "e", Duration::from_secs(10)).await;
+    // Sin escribir ni un byte, pero su huella tarda segundos.
+    let grande = c.0.join("grande.bin");
+    std::fs::File::create(&grande)
+        .unwrap()
+        .set_len(HUELLA_LENTA)
+        .unwrap();
+    // Dos destinos que no contestan: el segundo sigue esperando a la importación.
+    let destinos: Vec<String> = (0..2)
+        .map(|_| {
+            billete::crear(
+                &EndpointAddr::new(SecretKey::generate().public())
+                    .with_ip_addr("127.0.0.1:9".parse().unwrap()),
+            )
+        })
+        .collect();
+    let ids = e
+        .ofrecer_varios(&destinos, vec![(grande, "grande.bin".into())])
+        .unwrap();
+    e.cancelar(ids[0]).unwrap();
+    let fin = evento(&e, "fin").await;
+    assert_eq!(
+        (fin["id"].as_u64(), fin["error"].as_str()),
+        (Some(ids[0]), Some("cancelado"))
+    );
+    // La importación aún no ha terminado: no hay etiqueta temporal del archivo.
+    let etiquetas = e.0.store.tags().list_temp_tags().await.unwrap();
+    tokio::pin!(etiquetas);
+    assert!(etiquetas.next().await.is_none());
+    e.cancelar(ids[1]).unwrap();
+    e.cerrar().await;
+}
+
+/// Tamaño de un archivo cuya huella tarda lo bastante para medir contra ella.
+const HUELLA_LENTA: u64 = 1 << 30;
+
+#[tokio::test]
+async fn cerrar_no_libera_las_reservas() {
+    let c = Carpeta::nueva();
+    let e = equipo(&c, "e", Duration::from_secs(10)).await;
+    let h = Hash::new(b"a medias");
+    e.0.store
+        .tags()
+        .set(format!("rx/{}/{}", h.to_hex(), ahora() - 1), h)
+        .await
+        .unwrap();
+    let a = Archivo {
+        nombre: "a.bin".into(),
+        tamano: 8,
+        hash: h,
+    };
+    let t = e.0.cerrar.child_token();
+    e.0.cerrar.cancel(); // como al cerrar, pero con el almacén aún abierto
+    assert_eq!(
+        e.bajar(1, e.clave(), &[&a], &c.0.join("destino"), None, &t)
+            .await,
+        Err("cancelado")
+    );
+    assert!(!reservas(&e, h).await.is_empty());
+    e.cerrar().await;
+}
+
+#[tokio::test]
+async fn la_huella_de_lo_que_ya_existe_no_bloquea_cancelar() {
+    let c = Carpeta::nueva();
+    let e = equipo(&c, "e", Duration::from_secs(10)).await;
+    let destino = c.0.join("destino");
+    std::fs::create_dir_all(&destino).unwrap();
+    // Mismo nombre y tamaño que lo ofrecido, otra huella: hay que leerlo entero para saberlo.
+    std::fs::File::create(destino.join("a.bin"))
+        .unwrap()
+        .set_len(HUELLA_LENTA)
+        .unwrap();
+    let a = Archivo {
+        nombre: "a.bin".into(),
+        tamano: HUELLA_LENTA,
+        hash: Hash::new(b"otra"),
+    };
+    let inicio = Instant::now();
+    assert!(!igual(&destino.join("a.bin"), &a));
+    let huella = inicio.elapsed();
+    let cancelar = CancellationToken::new();
+    let elegidos = [&a];
+    let inicio = Instant::now();
+    let (r, _) = tokio::join!(
+        e.bajar(1, e.clave(), &elegidos, &destino, None, &cancelar),
+        async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            cancelar.cancel();
+        }
+    );
+    assert_eq!(r, Err("cancelado"));
+    let tardo = inicio.elapsed();
+    assert!(tardo < huella / 2, "tardó {tardo:?}; la huella, {huella:?}");
+    e.cerrar().await;
+}
+
+#[test]
+fn temporales_viejos_de_un_proceso_muerto_se_barren() {
+    let c = Carpeta::nueva();
+    let viejo = c.0.join(".beamline-7-0.beamline-parte");
+    let reciente = c.0.join(".beamline-7-1.beamline-parte");
+    let legado = c.0.join("a.txt.beamline-parte");
+    let hace_dos_dias = SystemTime::now() - Duration::from_secs(2 * 86_400);
+    for r in [&viejo, &reciente, &legado] {
+        std::fs::write(r, b"x").unwrap();
+    }
+    for r in [&viejo, &legado] {
+        let f = std::fs::File::options().write(true).open(r).unwrap();
+        f.set_modified(hace_dos_dias).unwrap();
+    }
+    let (_t, _f) = Temporal::crear(&c.0, 7).unwrap();
+    assert!(!viejo.exists());
+    assert!(reciente.exists());
+    assert!(legado.exists());
+}
+
+#[tokio::test]
+async fn un_miembro_inalcanzable_se_descarta_para_los_demas_archivos() {
+    let c = Carpeta::nueva();
+    let a = equipo(&c, "a", Duration::from_secs(10)).await;
+    let e = equipo(&c, "e", Duration::from_secs(10)).await;
+    e.0.memoria.add_endpoint_info(a.0.router.endpoint().addr());
+    let tamano = grupo::MIN_REPARTO;
+    let tag =
+        a.0.store
+            .blobs()
+            .add_slice(vec![7u8; tamano as usize])
+            .await
+            .unwrap();
+    a.autorizar(e.clave(), 1, std::iter::once(tag.hash));
+    let _proteccion = e.0.store.tags().temp_tag(tag.hash).await.unwrap();
+    let ausente = SecretKey::generate().public();
+    let g = Grupo {
+        miembros: vec![e.clave(), ausente],
+        yo: 0,
+        descartados: Mutex::default(),
+    };
+    let archivo = Archivo {
+        nombre: "a.bin".into(),
+        tamano,
+        hash: tag.hash,
+    };
+    let cancelar = CancellationToken::new();
+    e.bajar_en_grupo(1, a.clave(), &archivo, &g, 0, tamano, &cancelar)
+        .await
+        .unwrap();
+    // Su trozo llegó del emisor, y en los archivos siguientes ya no se le espera.
+    assert!(g.descartados.lock().unwrap().contains(&ausente));
+    a.cerrar().await;
+    e.cerrar().await;
+}
+
+#[tokio::test]
+async fn en_grupo_lo_publicado_sigue_protegido_de_la_limpieza() {
+    let c = Carpeta::nueva();
+    let e = equipo(&c, "e", Duration::from_secs(10)).await;
+    // El primer archivo ya está en el almacén; el segundo no llega nunca, porque el otro extremo calla.
+    let ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let callado = Router::builder(ep)
+        .accept(iroh_blobs::ALPN, Mudo(Arc::default()))
+        .spawn();
+    e.0.memoria.add_endpoint_info(callado.endpoint().addr());
+    let blobs = e.0.store.blobs();
+    let primero = blobs.add_slice(b"contenido").temp_tag().await.unwrap();
+    let h = primero.hash();
+    let archivos = [
+        Archivo {
+            nombre: "a.bin".into(),
+            tamano: 9,
+            hash: h,
+        },
+        Archivo {
+            nombre: "b.bin".into(),
+            tamano: 1,
+            hash: Hash::new(b"no llega"),
+        },
+    ];
+    let g = Grupo {
+        miembros: vec![e.clave(), SecretKey::generate().public()],
+        yo: 0,
+        descartados: Mutex::default(),
+    };
+    let destino = c.0.join("destino");
+    let cancelar = CancellationToken::new();
+    let elegidos: Vec<&Archivo> = archivos.iter().collect();
+    let bajada = e.bajar(
+        1,
+        callado.endpoint().id(),
+        &elegidos,
+        &destino,
+        Some(&g),
+        &cancelar,
+    );
+    tokio::pin!(bajada);
+    let limpiezas = async {
+        while !destino.join("a.bin").exists() || !reservas(&e, h).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(primero);
+        // Un blob sin etiquetas hace de testigo: cuando la limpieza se lo lleva, ya pasó por el primero.
+        let testigo = blobs.add_slice(b"testigo").temp_tag().await.unwrap().hash();
+        while e
+            .0
+            .store
+            .remote()
+            .local(testigo)
+            .await
+            .unwrap()
+            .is_complete()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        r = &mut bajada => panic!("la bajada terminó: {r:?}"),
+        r = tokio::time::timeout(Duration::from_secs(10), limpiezas) => r.unwrap(),
+    }
+    assert!(e.0.store.remote().local(h).await.unwrap().is_complete());
+    cancelar.cancel();
+    assert_eq!(bajada.await, Err("cancelado"));
+    e.cerrar().await;
+    callado.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn una_direccion_de_grupo_dura_mientras_alguna_recepcion_la_use() {
+    let c = Carpeta::nueva();
+    let e = equipo(&c, "e", Duration::from_secs(10)).await;
+    let m = EndpointAddr::new(SecretKey::generate().public())
+        .with_ip_addr("127.0.0.1:9".parse().unwrap());
+    assert!(e.apuntar_direccion(m.clone()));
+    assert!(e.apuntar_direccion(m.clone()));
+    e.soltar_direccion(m.id);
+    assert!(e.0.memoria.get_endpoint_info(m.id).is_some());
+    e.soltar_direccion(m.id);
+    assert!(e.0.memoria.get_endpoint_info(m.id).is_none());
+    // La que ya se conocía por otra vía no es del grupo: ni se apunta ni se olvida. La propia, tampoco.
+    e.0.memoria.add_endpoint_info(m.clone());
+    assert!(!e.apuntar_direccion(m.clone()));
+    assert!(!e.apuntar_direccion(EndpointAddr::new(e.clave())));
+    e.cerrar().await;
+}
+
+/// Necesita `--features prueba`, por el relé local.
+#[cfg(feature = "prueba")]
+#[tokio::test]
+async fn con_solo_rele_no_se_apunta_ninguna_direccion_del_grupo() {
+    let c = Carpeta::nueva();
+    let (_mapa, url, _servidor) = iroh::test_utils::run_relay_server().await.unwrap();
+    let e = Equipo::abrir(Config {
+        rele: Rele::Url(url),
+        solo_rele: true,
+        inseguro: true,
+        ..config(&c, "e")
+    })
+    .await
+    .unwrap();
+    let ajeno: RelayUrl = "https://rele-ajeno.invalid".parse().unwrap();
+    let x = EndpointAddr::new(SecretKey::generate().public()).with_relay_url(ajeno);
+    assert!(!e.apuntar_direccion(x.clone()));
+    assert!(e.0.memoria.get_endpoint_info(x.id).is_none());
+    e.cerrar().await;
+}
+
+#[test]
+fn alias_de_par_se_limpia() {
+    assert_eq!(
+        alias_limpio("Portátil de Ana\nHuella: sol casa").as_deref(),
+        Some("Portátil de AnaHuella: sol casa")
+    );
+    assert_eq!(alias_limpio("  Ana\u{202E} ").as_deref(), Some("Ana"));
+    assert_eq!(alias_limpio("   \t\u{200B}"), None);
+    assert_eq!(alias_limpio(&"a".repeat(300)).unwrap().chars().count(), 64);
+    let h = "0".repeat(64);
+    let oferta = |alias: &str| json!({"type": "oferta", "version": 1, "alias": alias, "archivos": [{"nombre": "a.txt", "tamano": 1, "hash": h}]});
+    assert!(leer_oferta(&oferta("   ")).is_none());
+    assert_eq!(
+        leer_oferta(&oferta("Ana\nHuella: x")).unwrap().0,
+        "AnaHuella: x"
+    );
+}
+
+#[tokio::test]
+async fn publica_en_rutas_de_mas_de_260_caracteres() {
+    let c = Carpeta::nueva();
+    let e = equipo(&c, "e", Duration::from_secs(10)).await;
+    let tag = e.0.store.blobs().add_slice(b"contenido").await.unwrap();
+    let a = Archivo {
+        nombre: format!("{0}/{0}/{0}/a.txt", "x".repeat(100)),
+        tamano: 9,
+        hash: tag.hash,
+    };
+    let destino = c.0.join("destino");
+    let mut rutas = Vec::new();
+    // La segunda vez lo encuentra ya publicado.
+    for _ in 0..2 {
+        let cancelar = CancellationToken::new();
+        let r = e
+            .bajar(1, e.clave(), &[&a], &destino, None, &cancelar)
+            .await;
+        rutas.push(r.unwrap().remove(0));
+    }
+    assert!(rutas[0].chars().count() > 260);
+    assert_eq!(std::fs::read(&rutas[0]).unwrap(), b"contenido");
+    assert_eq!(rutas[0], rutas[1]);
+    e.cerrar().await;
+}
+
+#[tokio::test]
+async fn aceptar_deja_margen_de_espacio() {
+    let c = Carpeta::nueva();
+    let e = equipo(&c, "e", Duration::from_secs(10)).await;
+    let libre = fs4::available_space(&c.0).unwrap();
+    // Almacén y destino en el mismo volumen: hace falta el doble. Justo al límite no queda margen.
+    let _rx = pendiente(&e, 1, libre / 2);
+    assert_eq!(
+        e.responder(1, vec![0], Some(c.0.join("destino")))
+            .unwrap_err()
+            .0,
+        "espacio"
+    );
+    e.cerrar().await;
+}
+
+#[tokio::test]
+async fn recibir_no_pasa_del_marco_local() {
+    let c = Carpeta::nueva();
+    let e = equipo(&c, "e", Duration::from_secs(10)).await;
+    for _ in 0..2 {
+        let grande = json!({"type": "cercano", "relleno": "a".repeat(600 * 1024)});
+        e.0.eventos.lock().unwrap().cola.push_back(grande);
+    }
+    let n = Notify::new();
+    for _ in 0..2 {
+        assert_eq!(e.recibir(Duration::from_millis(10), &n).await.len(), 1);
+    }
+    // Un `fin` con más rutas de las que caben sale con las primeras.
+    let rutas = recortar_rutas(vec![format!("C:\\destino\\{}", "x".repeat(1000)); 4096]);
+    assert!(!rutas.is_empty() && rutas.len() < 4096);
+    let lote = json!({"eventos": [{"type": "fin", "id": 1, "ok": true, "rutas": rutas}]});
+    assert!(serde_json::to_vec(&lote).unwrap().len() < marco::MAX_LOCAL - 1024);
     e.cerrar().await;
 }

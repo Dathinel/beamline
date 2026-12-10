@@ -27,6 +27,7 @@ blake3 = { version = "1.8.7", features = ["mmap"] }
 
 [dev-dependencies]
 rand = "0.9"
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 lto = true

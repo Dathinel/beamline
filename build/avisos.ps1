@@ -1,7 +1,7 @@
 ﻿# Genera dist\AVISOS-TERCEROS.txt: los textos de licencia y avisos de lo que se distribuye con BeamLine.
 # - Rust: cada crate que entra en beamline-red para Windows o Linux (cargo tree), con sus LICENSE*/COPYING*/NOTICE*;
 #   los textos iguales salen una vez, con la lista de crates que los usan.
-# - .NET: el runtime (va dentro del exe con Native AOT), Windows App SDK (Windows) y SkiaSharp/HarfBuzzSharp con sus
+# - .NET: el runtime (va dentro del exe con Native AOT), Windows App SDK y WebView2 (Windows) y SkiaSharp/HarfBuzzSharp con sus
 #   avisos de terceros (Linux; se leen del volumen de Docker beamline-nuget, que deja build\app-linux.ps1).
 # Uso: powershell -NoProfile -ExecutionPolicy Bypass -File build\avisos.ps1
 $ErrorActionPreference = 'Stop'
@@ -70,12 +70,12 @@ $dotnet = $env:DOTNET_ROOT
 Archivo '.NET (runtime dentro del ejecutable): licencia' (Join-Path $dotnet 'LICENSE.txt')
 Archivo '.NET: avisos de terceros' (Join-Path $dotnet 'ThirdPartyNotices.txt')
 $nuget = $env:NUGET_PACKAGES
-foreach ($p in 'microsoft.windowsappsdk.winui', 'microsoft.windowsappsdk.foundation', 'microsoft.windowsappsdk.base') {
-    $d = Get-ChildItem -LiteralPath (Join-Path $nuget $p) -Directory | Sort-Object Name | Select-Object -Last 1
+foreach ($p in 'microsoft.windowsappsdk.winui', 'microsoft.windowsappsdk.foundation', 'microsoft.windowsappsdk.base', 'microsoft.windowsappsdk.interactiveexperiences', 'microsoft.web.webview2') {
+    $d = Get-ChildItem -LiteralPath (Join-Path $nuget $p) -Directory | Sort-Object { [version]$_.Name } | Select-Object -Last 1
     Archivo "$p $($d.Name) (solo Windows): licencia" (Join-Path $d.FullName 'license.txt')
     if (Test-Path -LiteralPath (Join-Path $d.FullName 'NOTICE.txt')) { Archivo "$p $($d.Name): avisos" (Join-Path $d.FullName 'NOTICE.txt') }
 }
-# SkiaSharp y HarfBuzzSharp nativos de Linux: sus avisos van guardados en buildvisos-linux (salen de sus paquetes
+# SkiaSharp y HarfBuzzSharp nativos de Linux: sus avisos van guardados en build\avisos-linux (salen de sus paquetes
 # NuGet; al subir de versión se vuelven a copiar del volumen beamline-nuget de Docker).
 foreach ($f in Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'avisos-linux') -File | Sort-Object Name) { Archivo "$($f.BaseName) (solo Linux)" $f.FullName }
 

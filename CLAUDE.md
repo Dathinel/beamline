@@ -19,7 +19,7 @@ App de envío de archivos tipo LocalSend que también funciona por internet: iro
   - Rust: `cd red; cargo test` (y `--features prueba` para la del relé local); `cargo deny check`. Hay 41: 21 unitarias (`src\equipo\pruebas.rs` y el reparto de `grupo.rs`) y 20 de punta a punta (`tests\transferencias.rs` y `tests\grupo.rs`, que incluye un miembro hostil del grupo).
   - Linux: `BeamLine.slnx` no incluye `BeamLine.App.Desktop`. Tras tocar `src\BeamLine.App`, hay que correr `build\app-linux.ps1 -Autoprueba` (Docker).
   - C#: `dotnet test BeamLine.slnx`. Hay 11, y 10 de ellas usan procesos reales.
-  - No hay CI porque no hay remoto.
+  - No hay CI todavía (el remoto existe desde el 23-nov; falta el workflow).
 
 ## Estado
 
@@ -122,7 +122,7 @@ Detalles que conviene saber:
      - `build\app-linux.ps1` compila en Docker y pasa la autoprueba bajo Xvfb;
      - Windows envía a Linux con la huella igual.
    - **Autoprueba** con un 4.º paso, el diálogo de oferta: arreglado `SelectAll`/`SelectedRanges`, que no existen en Uno.
-   - **Distribución** (`build\distribuir.ps1`): zip de 30,8 MB; instalador Inno de 20,4 MB, probado en silencio (instalar, autoprueba y desinstalar); `catalogo-beamline.json` sin firmar; `.tar.gz` de Linux de 38 MB.
+   - **Distribución** (`build\distribuir.ps1`): zip de 30,8 MB; instalador Inno de 20,4 MB, probado en silencio (instalar, autoprueba y desinstalar; falta repetirlo con la app abierta: la desinstalación debe negarse sin borrar nada); `catalogo-beamline.json` sin firmar; `.tar.gz` de Linux de 38 MB.
    - `cargo deny` en verde y `LICENCIAS.md` completo.
 
    **La v0.1.0 salió sin permiso de Daniel y se retiró a borrador** (23-nov): no la había autorizado, faltaban icono e interfaz cuidada y decía «billete» en vez de «ticket». Regla: una release solo con su autorización expresa; la versión de trabajo es **0.0.1**.

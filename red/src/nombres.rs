@@ -17,9 +17,12 @@ fn parte_valida(p: &str) -> bool {
     if p.is_empty() || p.len() > 255 || p == "." || p == ".." || p.ends_with(['.', ' ']) {
         return false;
     }
-    if p.chars()
-        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*'))
-    {
+    // Las marcas de dirección de texto disfrazan la extensión: «informe[U+202E]fdp.exe» se ve «informeexe.pdf».
+    if p.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*'
+                | '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    }) {
         return false;
     }
     let base = p.split('.').next().unwrap_or("").trim_end();
@@ -109,6 +112,7 @@ mod pruebas {
             "ñandú.mp4",
             ".oculto",
             "a..b",
+            "👨\u{200D}👩\u{200D}👧.png", // el ZWJ de los emojis compuestos sigue valiendo
         ] {
             assert!(valido(n), "{n}");
         }
@@ -145,6 +149,10 @@ mod pruebas {
             "CONIN$",
             "conout$.txt",
             "COM¹",
+            "informe\u{202E}fdp.exe",
+            "a\u{2066}b",
+            "a\u{200F}.txt",
+            "a\u{061C}b",
             &largo,
         ] {
             assert!(!valido(n), "{n:?}");

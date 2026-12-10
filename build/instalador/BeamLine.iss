@@ -1,4 +1,4 @@
-; Instalador de BeamLine (Inno Setup 7). Lo compila build\distribuir.ps1.
+﻿; Instalador de BeamLine (Inno Setup 7). Lo compila build\distribuir.ps1.
 ; Por usuario y sin permisos de administrador: {userpf}\BeamLine (%LOCALAPPDATA%\Programs\BeamLine).
 
 #ifndef Version
@@ -60,3 +60,17 @@ Name: "{autodesktop}\BeamLine"; Filename: "{app}\BeamLine.exe"; Comment: "Enviar
 
 [Run]
 Filename: "{app}\BeamLine.exe"; Description: "Abrir BeamLine"; Flags: nowait postinstall skipifsilent
+
+[Code]
+// El desinstalador de Inno no cierra la app: con BeamLine abierto dejaría archivos en uso y sin desinstalador.
+// El mutex lo crea la app (App.xaml.cs) y vive mientras esté abierta.
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  while CheckForMutexes('BeamLine-4E2B6C1D') do
+    if UninstallSilent or (MsgBox('BeamLine está abierto. Ciérralo y pulsa Aceptar para seguir con la desinstalación.', mbError, MB_OKCANCEL) <> IDOK) then
+    begin
+      Result := False;
+      Exit;
+    end;
+end;

@@ -374,6 +374,27 @@ async fn archivo_cambiado_mientras_se_envia() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn un_rechazo_no_se_confunde_con_un_archivo_cambiado() {
+    let c = Carpeta::nueva();
+    let (a, b) = (
+        equipo(&c.0, "ana", 1 << 40).await,
+        equipo(&c.0, "beto", 1 << 40).await,
+    );
+    aleatorio(&c.0.join("g.bin"), 8 << 20);
+    let (mut va, mut vb) = (Vec::new(), Vec::new());
+    let e = a
+        .ofrecer(&b.billete(), vec![(c.0.join("g.bin"), "g.bin".into())])
+        .unwrap();
+    let o = esperar(&b, &mut vb, tipo("oferta")).await;
+    aleatorio(&c.0.join("g.bin"), 4 << 20); // cambia mientras el otro decide
+    b.responder(o["oferta"].as_u64().unwrap(), vec![], None)
+        .unwrap();
+    assert_eq!(esperar(&a, &mut va, fin_de(e)).await["error"], "rechazado");
+    a.cerrar().await;
+    b.cerrar().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn limites_del_que_recibe() {
     let c = Carpeta::nueva();
     let (a, b) = (
@@ -426,6 +447,11 @@ async fn limites_del_que_recibe() {
         )
         .unwrap_err();
     assert_eq!(dup.0, "nombre-invalido");
+    assert!(
+        dup.1.contains("«a»"),
+        "el aviso no nombra el archivo: {}",
+        dup.1
+    );
     assert_eq!(
         a.ofrecer("beam1basura", vec![(c.0.join("y.bin"), "y".into())])
             .unwrap_err()
