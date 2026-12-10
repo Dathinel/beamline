@@ -741,6 +741,7 @@ async fn un_miembro_inalcanzable_se_descarta_para_los_demas_archivos() {
         miembros: vec![e.clave(), ausente],
         yo: 0,
         descartados: Mutex::default(),
+        negados: Mutex::default(),
     };
     let archivo = Archivo {
         nombre: "a.bin".into(),
@@ -790,6 +791,7 @@ async fn en_grupo_lo_publicado_sigue_protegido_de_la_limpieza() {
         miembros: vec![e.clave(), SecretKey::generate().public()],
         yo: 0,
         descartados: Mutex::default(),
+        negados: Mutex::default(),
     };
     let destino = c.0.join("destino");
     let cancelar = CancellationToken::new();

@@ -30,6 +30,9 @@ pub struct Grupo {
     pub yo: usize,
     /// Miembros a los que no se llegó o que no sirvieron su trozo: en los demás archivos se pide ya al emisor.
     pub descartados: Mutex<HashSet<EndpointId>>,
+    /// Miembros que se negaron a contestar durante toda la espera (no aceptaron, o no eligieron ese archivo): en los
+    /// demás archivos se les pregunta una vez, sin repreguntar.
+    pub negados: Mutex<HashSet<EndpointId>>,
 }
 
 impl Grupo {
@@ -58,12 +61,12 @@ impl Grupo {
             return Err(());
         }
         let yo = miembros.iter().position(|m| *m == yo).ok_or(())?;
-        let descartados = Mutex::default();
         Ok(Some((
             Grupo {
                 miembros,
                 yo,
-                descartados,
+                descartados: Mutex::default(),
+                negados: Mutex::default(),
             },
             addrs,
         )))
@@ -117,7 +120,7 @@ impl Equipo {
                 let listo = if descartado {
                     Some(false)
                 } else {
-                    self.esperar_trozo(par, a.hash, &rango, senal).await
+                    self.esperar_trozo(grupo, par, a.hash, &rango, senal).await
                 };
                 // Con tope: un par que sirve a goteo no frena; lo que no dio, lo da el emisor.
                 let bytes = a.tamano.div_ceil(grupo.miembros.len() as u64);
@@ -228,56 +231,103 @@ impl Equipo {
         }
     }
 
-    /// Mira con `observe` si `par` ya tiene `rango`. Lo da por perdido si se niega (no aceptó), se va, no tiene nada
-    /// en un rato, deja de avanzar o tarda demasiado. `None` si no se pudo conectar con él o, con el relé de n0, no se
-    /// llegó a él directo.
+    /// Mira con `observe` si `par` ya tiene `rango`. Lo da por perdido si se va, no tiene nada en un rato, deja de
+    /// avanzar o tarda demasiado. Si se niega antes de contestar nada es que aún no ha aceptado la oferta (solo da
+    /// permisos al aceptar): se le vuelve a preguntar hasta `ESPERA_PRIMERO`, como a uno que todavía no tiene nada.
+    /// Así quien acepta primero no pide al emisor los trozos de los que aceptan unos segundos después.
+    /// `None` si no se pudo conectar con él o, con el relé de n0, no se llegó a él directo.
+    /// Un par que agotó esa espera sin contestar queda en `grupo.negados`: en los demás archivos se le pregunta una
+    /// sola vez, para que uno que rechazó no cueste 10 s por archivo. Si vuelve a contestar, sale de ahí.
     async fn esperar_trozo(
         &self,
+        grupo: &Grupo,
         par: EndpointId,
         hash: Hash,
         rango: &ChunkRanges,
         senal: &Senal,
     ) -> Option<bool> {
         let ep = self.0.router.endpoint();
-        let conn = tokio::time::timeout(ESPERA_CONEXION, ep.connect(par, iroh_blobs::ALPN))
-            .await
-            .ok()?
-            .ok()?;
-        if self.0.exigir_directa {
-            // shortcut: se mira esta conexión; la del descargador va al mismo par por el mismo socket.
-            let hasta = tokio::time::Instant::now() + ESPERA_DIRECTA_PAR;
-            while !conn.paths().iter().any(|p| p.is_selected() && p.is_ip()) {
-                // No hay ruta directa con este par: no depende del archivo, así que se descarta.
-                if tokio::time::Instant::now() >= hasta {
-                    return None;
+        let tope = tokio::time::Instant::now() + INACTIVIDAD / 2;
+        let negado = grupo.negados.lock().unwrap().contains(&par);
+        // Los 10 s cuentan desde que hay conexión: llegar a un par lento (relé, NAT) no se come su plazo.
+        let mut primero: Option<tokio::time::Instant> = None;
+        loop {
+            let plazo = match primero {
+                None => ESPERA_CONEXION,
+                Some(p) => p.saturating_duration_since(tokio::time::Instant::now()),
+            };
+            let conn = match tokio::time::timeout(plazo, ep.connect(par, iroh_blobs::ALPN)).await {
+                Ok(Ok(c)) => c,
+                // En una repregunta ya se le alcanzó una vez: no llegar a tiempo no lo descarta, pero sigue sin
+                // haber contestado.
+                _ if primero.is_some() => {
+                    grupo.negados.lock().unwrap().insert(par);
+                    return Some(false);
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                _ => return None,
+            };
+            if self.0.exigir_directa && primero.is_none() {
+                // shortcut: se mira esta conexión; la del descargador va al mismo par por el mismo socket.
+                let hasta = tokio::time::Instant::now() + ESPERA_DIRECTA_PAR;
+                while !conn.paths().iter().any(|p| p.is_selected() && p.is_ip()) {
+                    // No hay ruta directa con este par: no depende del archivo, así que se descarta.
+                    if tokio::time::Instant::now() >= hasta {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+            let pedido = ObserveRequest {
+                hash,
+                ranges: RangeSpec::new(rango.clone()),
+            };
+            let p = *primero.get_or_insert_with(|| tokio::time::Instant::now() + ESPERA_PRIMERO);
+            let vivo = conn.clone();
+            let s = self.0.store.remote().observe(conn, pedido);
+            match esperar_bitfields(s, rango, senal, p, tope).await {
+                Some(listo) => {
+                    grupo.negados.lock().unwrap().remove(&par);
+                    return Some(listo);
+                }
+                // Quien no ha aceptado cierra la conexión entera (`ClientConnected`); si sigue abierta, aceptó pero
+                // no da este archivo (no lo eligió, o ya lo tenía): no hay nada que esperar.
+                None if vivo.close_reason().is_none() && tokio::time::Instant::now() < p => {
+                    return Some(false);
+                }
+                None if !negado && tokio::time::Instant::now() + REPREGUNTA < p => {
+                    tokio::time::sleep(REPREGUNTA).await
+                }
+                None => {
+                    grupo.negados.lock().unwrap().insert(par);
+                    return Some(false);
+                }
             }
         }
-        let pedido = ObserveRequest {
-            hash,
-            ranges: RangeSpec::new(rango.clone()),
-        };
-        let s = self.0.store.remote().observe(conn, pedido);
-        Some(esperar_bitfields(s, rango, senal).await)
     }
 }
 
-/// Sigue los avisos de `observe` hasta que el par tiene `rango` entero. La espera y la señal solo se renuevan si el
-/// par avanza de verdad, y el total queda por debajo de la inactividad del emisor: un par lento u hostil no puede
-/// tener parado a este equipo hasta que el emisor dé su envío por perdido.
+/// Cada cuánto se vuelve a preguntar a un par que todavía no ha aceptado la oferta.
+const REPREGUNTA: Duration = Duration::from_millis(500);
+
+/// Sigue los avisos de `observe` hasta que el par tiene `rango` entero. Sin novedades se le espera hasta `primero` y
+/// después `ESPERA_TROZO` desde la última; la señal solo se renueva si avanza de verdad. Nunca pasa de `tope`, por
+/// debajo de la inactividad del emisor: un par lento u hostil no puede tener parado a este equipo hasta que el emisor
+/// dé su envío por perdido. `None` si el par corta o calla sin dar ningún aviso (no ha aceptado todavía).
 async fn esperar_bitfields(
     s: impl n0_future::Stream<Item = std::io::Result<Bitfield>>,
     rango: &ChunkRanges,
     senal: &Senal,
-) -> bool {
+    primero: tokio::time::Instant,
+    tope: tokio::time::Instant,
+) -> Option<bool> {
     tokio::pin!(s);
-    let tope = tokio::time::Instant::now() + INACTIVIDAD / 2;
-    let mut hasta = tokio::time::Instant::now() + ESPERA_PRIMERO;
+    let mut hasta = primero;
     let mut tiene = ChunkRanges::empty();
+    let mut contesto = false;
     loop {
         match tokio::time::timeout_at(hasta.min(tope), s.next()).await {
             Ok(Some(Ok(b))) => {
+                contesto = true;
                 let nuevo = (rango.clone() & b.ranges) | tiene.clone();
                 if nuevo != tiene {
                     tiene = nuevo;
@@ -285,10 +335,14 @@ async fn esperar_bitfields(
                     hasta = tokio::time::Instant::now() + ESPERA_TROZO;
                 }
                 if tiene == *rango {
-                    return true;
+                    return Some(true);
                 }
             }
-            _ => return false,
+            // Cortó o calló sin contestar nada: como si aún no hubiera aceptado.
+            _ if !contesto => return None,
+            // shortcut: un miembro hostil que contesta un aviso vacío y calla cuesta 10 s por archivo (como antes);
+            // descartarlo por eso descartaría también a uno honrado que tarda en empezar.
+            _ => return Some(false),
         }
     }
 }
@@ -312,6 +366,7 @@ mod pruebas {
                 miembros: (0..n).map(|_| clave()).collect(),
                 yo: 0,
                 descartados: Mutex::default(),
+                negados: Mutex::default(),
             };
             for tamano in [
                 1u64,
@@ -352,14 +407,23 @@ mod pruebas {
         })
     }
 
+    /// Plazos de `esperar_bitfields` contados desde ahora, como los pone `esperar_trozo`.
+    fn plazos() -> (tokio::time::Instant, tokio::time::Instant) {
+        let ahora = tokio::time::Instant::now();
+        (ahora + ESPERA_PRIMERO, ahora + INACTIVIDAD / 2)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn un_par_que_no_avanza_o_tarda_demasiado_no_retiene_el_trozo() {
         let inicio = tokio::time::Instant::now();
         // Repite el mismo aviso parcial: se le deja a los 30 s del primero y la señal solo cuenta ese.
         let senal = Senal::default();
         let rango = ChunkRanges::chunks(0..32);
-        assert!(
-            !esperar_bitfields(cada_29_s(|_| ChunkRanges::chunks(0..16)), &rango, &senal).await
+        let (p, t) = plazos();
+        let s = cada_29_s(|_| ChunkRanges::chunks(0..16));
+        assert_eq!(
+            esperar_bitfields(s, &rango, &senal, p, t).await,
+            Some(false)
         );
         assert_eq!(inicio.elapsed(), ESPERA_TROZO);
         assert_eq!(senal.0.load(Ordering::Relaxed), 1);
@@ -367,14 +431,48 @@ mod pruebas {
         // Avanza un poco cada vez pero no acaba: se le deja a la mitad de la inactividad del emisor.
         let inicio = tokio::time::Instant::now();
         let rango = ChunkRanges::chunks(0..1 << 20);
-        assert!(
-            !esperar_bitfields(cada_29_s(|i| ChunkRanges::chunks(0..i + 1)), &rango, &senal).await
+        let (p, t) = plazos();
+        let s = cada_29_s(|i| ChunkRanges::chunks(0..i + 1));
+        assert_eq!(
+            esperar_bitfields(s, &rango, &senal, p, t).await,
+            Some(false)
         );
         assert_eq!(inicio.elapsed(), INACTIVIDAD / 2);
 
         // Y el que sí lo tiene entero se acepta al primer aviso.
         let rango = ChunkRanges::chunks(0..32);
-        assert!(esperar_bitfields(cada_29_s(|_| ChunkRanges::chunks(0..32)), &rango, &senal).await);
+        let (p, t) = plazos();
+        let s = cada_29_s(|_| ChunkRanges::chunks(0..32));
+        assert_eq!(esperar_bitfields(s, &rango, &senal, p, t).await, Some(true));
+    }
+
+    /// Un par que corta antes de contestar (aún no aceptó) da `None` para volver a preguntarle; si corta después de
+    /// algún aviso, se le da por perdido.
+    #[tokio::test(start_paused = true)]
+    async fn un_par_que_aun_no_acepto_se_vuelve_a_preguntar() {
+        let senal = Senal::default();
+        let rango = ChunkRanges::chunks(0..32);
+        let (p, t) = plazos();
+        let negado = n0_future::stream::iter([Err(std::io::Error::other("permiso"))]);
+        assert_eq!(esperar_bitfields(negado, &rango, &senal, p, t).await, None);
+        let (p, t) = plazos();
+        let vacio = n0_future::stream::iter(Vec::<std::io::Result<Bitfield>>::new());
+        assert_eq!(esperar_bitfields(vacio, &rango, &senal, p, t).await, None);
+        // Callado sin contestar nada: igual que el que se niega, pero al agotar la espera.
+        let (p, t) = plazos();
+        let inicio = tokio::time::Instant::now();
+        let mudo = n0_future::stream::pending::<std::io::Result<Bitfield>>();
+        assert_eq!(esperar_bitfields(mudo, &rango, &senal, p, t).await, None);
+        assert_eq!(inicio.elapsed(), ESPERA_PRIMERO);
+        let (p, t) = plazos();
+        let parcial = n0_future::stream::iter([
+            Ok(Bitfield::new(ChunkRanges::chunks(0..16), 1 << 40)),
+            Err(std::io::Error::other("se fue")),
+        ]);
+        assert_eq!(
+            esperar_bitfields(parcial, &rango, &senal, p, t).await,
+            Some(false)
+        );
     }
 
     #[test]

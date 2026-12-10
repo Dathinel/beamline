@@ -127,8 +127,9 @@ Un billete es `beam1` seguido de base64url del JSON de la `EndpointAddr`, que ll
 - El grupo ocupa **un solo turno** de envío: lo toma el primero que acepta y se suelta al acabar el último.
 - El que recibe rechaza la oferta (marco inválido) si `grupo` no tiene de 2 a 8 billetes válidos y distintos, si no está él exactamente una vez o si está el que envía. Las direcciones del grupo solo se apuntan si acepta, y solo las de equipos que no conocía; se olvidan cuando deja de compartir la última recepción de grupo que las usa, salvo que entre tanto el usuario haya enviado algo a ese equipo. Con `soloRele` no se apunta ninguna, porque iroh conectaría al relé que dijera el emisor: a los miembros que no conocía ya no llega y sus trozos se los pide al emisor. Sigue sirviendo su trozo a los demás por su relé.
 - Cada archivo de 4 MiB o más se parte en tantos trozos como receptores, alineados a bloques de 16 KiB; el último acaba en el último KiB del archivo. El receptor `k` baja el trozo `k` del emisor. Cada uno de los demás trozos se lo pregunta con `observe` al receptor que le toca y, en cuanto lo tiene entero, se lo pide a él. Se pasa al emisor si:
-  - ese receptor se niega (no aceptó) o se va;
-  - no tiene nada en 10 s, por ejemplo porque se saltó el archivo al tenerlo ya;
+  - ese receptor se va después de contestar algo;
+  - se niega a dar ese archivo con la conexión abierta: aceptó la oferta, pero no eligió ese archivo o ya lo tenía. Se pasa al emisor en el acto;
+  - no tiene nada en 10 s. Un receptor que cierra la conexión, o que calla, antes de contestar nada aún no ha aceptado (los permisos llegan al aceptar): se le vuelve a preguntar cada 0,5 s dentro de esos mismos 10 s, contados desde que hay conexión. Así quien acepta primero no pide al emisor los trozos de los que aceptan unos segundos después (antes el emisor llegaba a subir el doble). Si rechazó, su trozo se pide al emisor a los 10 s, y en los demás archivos de esa recepción se le pregunta una sola vez, sin repreguntar, hasta que vuelva a contestar;
   - deja de avanzar 30 s (un aviso que no añade nada no cuenta);
   - no tiene el trozo entero en 5 minutos, la mitad de la inactividad del emisor;
   - sirve más despacio de 512 KiB/s (tope por trozo);

@@ -67,6 +67,11 @@ fn aleatorio(ruta: &Path, n: usize) -> Vec<u8> {
 
 /// Envía `tamano` bytes a tres a la vez y devuelve (bytes que subió el emisor, bytes que se sirvieron entre ellos).
 async fn a_tres(tamano: usize) -> (u64, u64) {
+    a_tres_con_pausa(tamano, Duration::ZERO).await
+}
+
+/// Como `a_tres`, pero cada receptor acepta `pausa` después del anterior, como personas que no contestan a la vez.
+async fn a_tres_con_pausa(tamano: usize, pausa: Duration) -> (u64, u64) {
     let c = Carpeta::nueva();
     let a = Equipo::abrir(config(&c.0, "ana")).await.unwrap();
     let mut rs = Vec::new();
@@ -92,6 +97,9 @@ async fn a_tres(tamano: usize) -> (u64, u64) {
         ofertas.push(o["oferta"].as_u64().unwrap());
     }
     for (k, (r, oferta)) in rs.iter().zip(ofertas).enumerate() {
+        if k > 0 {
+            tokio::time::sleep(pausa).await;
+        }
         r.responder(oferta, vec![0], Some(c.0.join(format!("destino-{k}"))))
             .unwrap();
     }
@@ -152,6 +160,21 @@ async fn a_tres_con_un_tamano_que_no_cuadra_con_los_bloques() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_tres_que_aceptan_a_destiempo_el_emisor_sube_una_vez() {
+    // Quien acepta primero no puede pedir el trozo a los demás hasta que acepten: se le vuelve a preguntar en vez de
+    // pedírselo al emisor (antes subía 40 MiB por 24).
+    const TAMANO: usize = 24 << 20;
+    // 2 s entre uno y otro: el último acepta ~4 s después del primero, con margen dentro de los 10 s de espera
+    // aunque el equipo vaya cargado.
+    let (subidos, de_otros) = a_tres_con_pausa(TAMANO, Duration::from_secs(2)).await;
+    eprintln!("CIFRAS a destiempo emisor={subidos} receptores={de_otros} tamano={TAMANO}");
+    assert!(
+        subidos * 10 < TAMANO as u64 * 13,
+        "el emisor subió {subidos} bytes de {TAMANO}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn un_receptor_que_rechaza_no_frena_a_los_demas() {
     let c = Carpeta::nueva();
     let a = Equipo::abrir(config(&c.0, "ana")).await.unwrap();
@@ -182,7 +205,8 @@ async fn un_receptor_que_rechaza_no_frena_a_los_demas() {
     })
     .await;
     assert_eq!(f["ok"], true, "{f}");
-    // Rosa rechazó: su trozo se pide al emisor enseguida, sin esperar los 30 s de un par callado.
+    // Rosa rechazó: se le repregunta los 10 s de un par que aún no ha aceptado y su trozo se pide al emisor, sin
+    // esperar los 30 s de un par callado.
     assert!(
         inicio.elapsed() < Duration::from_secs(20),
         "tardó {:?}",
@@ -197,6 +221,101 @@ async fn un_receptor_que_rechaza_no_frena_a_los_demas() {
     })
     .await;
     assert_eq!(f["error"], "rechazado");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uno_que_rechaza_solo_cuesta_la_espera_una_vez_por_oferta() {
+    // Con tres archivos grandes, a Rosa (que rechazó) se le espera 10 s en el primero y en los demás se le pregunta
+    // una sola vez: si no, serían 10 s por archivo.
+    let c = Carpeta::nueva();
+    let a = Equipo::abrir(config(&c.0, "ana")).await.unwrap();
+    let b = Equipo::abrir(config(&c.0, "beto")).await.unwrap();
+    let r = Equipo::abrir(config(&c.0, "rosa")).await.unwrap();
+    let mut archivos = Vec::new();
+    for i in 0..3 {
+        let n = format!("g{i}.bin");
+        aleatorio(&c.0.join(&n), 6 << 20);
+        archivos.push((c.0.join(&n), n));
+    }
+    let envios = a
+        .ofrecer_varios(&[b.billete(), r.billete()], archivos)
+        .unwrap();
+    let (mut vb, mut vr) = (Vec::new(), Vec::new());
+    let o = esperar(&r, &mut vr, |ev| ev["type"] == "oferta").await;
+    r.responder(o["oferta"].as_u64().unwrap(), vec![], None)
+        .unwrap();
+    let o = esperar(&b, &mut vb, |ev| ev["type"] == "oferta").await;
+    let inicio = Instant::now();
+    b.responder(
+        o["oferta"].as_u64().unwrap(),
+        vec![0, 1, 2],
+        Some(c.0.join("destino")),
+    )
+    .unwrap();
+    let mut va = Vec::new();
+    let f = esperar(&a, &mut va, |ev| {
+        ev["type"] == "fin" && ev["id"] == envios[0]
+    })
+    .await;
+    assert_eq!(f["ok"], true, "{f}");
+    assert!(
+        inicio.elapsed() < Duration::from_secs(20),
+        "tardó {:?}",
+        inicio.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uno_que_no_eligio_un_archivo_sigue_repartiendo_los_demas() {
+    // Rosa no eligió g0: se niega a dar su trozo (10 s y queda en `negados`), pero en g1, que sí eligió, contesta a
+    // la primera y reparte. El emisor sube g0 entero a Beto y g1 una sola vez entre los dos.
+    const TAMANO: u64 = 8 << 20;
+    let c = Carpeta::nueva();
+    let a = Equipo::abrir(config(&c.0, "ana")).await.unwrap();
+    let b = Equipo::abrir(config(&c.0, "beto")).await.unwrap();
+    let r = Equipo::abrir(config(&c.0, "rosa")).await.unwrap();
+    let mut archivos = Vec::new();
+    for i in 0..2 {
+        let n = format!("g{i}.bin");
+        aleatorio(&c.0.join(&n), TAMANO as usize);
+        archivos.push((c.0.join(&n), n));
+    }
+    let envios = a
+        .ofrecer_varios(&[b.billete(), r.billete()], archivos)
+        .unwrap();
+    let (mut vb, mut vr) = (Vec::new(), Vec::new());
+    let ob = esperar(&b, &mut vb, |ev| ev["type"] == "oferta").await;
+    let or = esperar(&r, &mut vr, |ev| ev["type"] == "oferta").await;
+    let inicio = Instant::now();
+    r.responder(
+        or["oferta"].as_u64().unwrap(),
+        vec![1],
+        Some(c.0.join("destino-r")),
+    )
+    .unwrap();
+    b.responder(
+        ob["oferta"].as_u64().unwrap(),
+        vec![0, 1],
+        Some(c.0.join("destino-b")),
+    )
+    .unwrap();
+    let mut va = Vec::new();
+    for id in &envios {
+        let f = esperar(&a, &mut va, |ev| ev["type"] == "fin" && ev["id"] == *id).await;
+        assert_eq!(f["ok"], true, "{f}");
+    }
+    assert!(
+        inicio.elapsed() < Duration::from_secs(25),
+        "tardó {:?}",
+        inicio.elapsed()
+    );
+    assert!(c.0.join("destino-r").join("g1.bin").exists());
+    let subidos = a.estado()["subidos"].as_u64().unwrap();
+    // g0 entero para Beto y g1 una vez: 2 × 8 MiB, con margen para algún bloque repetido.
+    assert!(
+        subidos * 10 < TAMANO * 2 * 12,
+        "el emisor subió {subidos} bytes"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
