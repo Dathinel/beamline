@@ -24,6 +24,7 @@ internal sealed class Ajustes
     public double LimiteSubidaMBs { get; set; }
     public List<Guardado> Equipos { get; set; } = [];
     private bool _noLeido; // el archivo existía y no se pudo leer: no se pisa sin apartarlo
+    internal bool NoLeido => _noLeido;
 
     public static Ajustes Cargar(string archivo)
     {

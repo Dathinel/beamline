@@ -39,10 +39,11 @@ public sealed partial class Destino(string clave) : Observable
     {
         get
         {
-            string donde = Cercano ? "En tu red" : Guardado ? "Guardado" : "";
-            if (Confianza) donde += " · guarda sin preguntar";
+            // La huella antes que «guarda sin preguntar»: es lo que se comprueba de viva voz y no debe cortarse.
             string huella = Texto.Huella(Clave);
-            return huella.Length == 0 ? donde : $"{donde} · {huella}";
+            string texto = Cercano ? "En tu red" : Guardado ? "Guardado" : "";
+            if (huella.Length > 0) texto += $" · {huella}";
+            return Confianza ? texto + " · guarda sin preguntar" : texto;
         }
     }
 

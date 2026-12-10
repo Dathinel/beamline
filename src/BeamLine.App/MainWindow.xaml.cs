@@ -56,6 +56,12 @@ public sealed partial class MainWindow : Window
         _archivoAjustes = Path.Combine(arranque.Datos, "ajustes.json");
         _ajustes = Ajustes.Cargar(_archivoAjustes);
         if (arranque.Perfil is not null && !File.Exists(_archivoAjustes)) _ajustes.Alias = $"{Environment.MachineName} ({arranque.Perfil})";
+        if (_ajustes.NoLeido)
+        {
+            // Sin saber si tenía «todo por mi relé», no se sale por el relé público: mejor solo la red local que mostrar la IP.
+            _ajustes.Rele = "ninguno";
+            Avisar("No se pudieron leer tus ajustes (el archivo está dañado o lo usa otro programa). Por ahora solo se conecta a tu red local y sin tus equipos guardados. Revísalos en Ajustes; el archivo anterior se guardará como ajustes.json.bak.", InfoBarSeverity.Warning);
+        }
         if (arranque.Autoprueba is not null)
         {
             _ajustes.Rele = "ninguno";
@@ -344,18 +350,20 @@ public sealed partial class MainWindow : Window
         GuardarEquipos();
     }
 
-    private void GuardarEquipos()
+    private bool GuardarEquipos()
     {
         _ajustes.Equipos = [.. Destinos.Where(d => d.Guardado).Select(d => new Guardado { Alias = d.Alias, Clave = d.Clave, Billete = d.Billete, Confianza = d.Confianza })];
-        try { _ajustes.Guardar(_archivoAjustes); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Avisar("No se pudieron guardar los ajustes: " + ex.Message, InfoBarSeverity.Warning); }
+        try { _ajustes.Guardar(_archivoAjustes); return true; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Avisar("No se pudieron guardar los ajustes: " + ex.Message, InfoBarSeverity.Warning); return false; }
     }
 
     private void CopiarBillete_Click(object sender, RoutedEventArgs e)
     {
         if (_beam is null)
         {
-            Avisar("Todavía no hay conexión: el ticket se puede copiar cuando termine de conectar.", InfoBarSeverity.Informational);
+            // Sin _beam y con el turno libre, la red no abrió o se detuvo: esperar no sirve.
+            if (_turnoRed.CurrentCount == 0) Avisar("Todavía no hay conexión: el ticket se puede copiar cuando termine de conectar.", InfoBarSeverity.Informational);
+            else Avisar("No hay conexión. Cierra y vuelve a abrir BeamLine.", InfoBarSeverity.Error);
             return;
         }
         try
@@ -908,7 +916,7 @@ public sealed partial class MainWindow : Window
         _ajustes.Rele = rele;
         _ajustes.SoloRele = soloRele;
         _ajustes.LimiteSubidaMBs = limiteMBs;
-        GuardarEquipos();
+        bool guardado = GuardarEquipos();
         if (!reabrir) return;
         // Espera a la apertura en marcha (el arranque u otro guardado): la última siempre abre con los ajustes vigentes.
         await _turnoRed.WaitAsync();
@@ -917,7 +925,8 @@ public sealed partial class MainWindow : Window
             // Se mira con el turno ya tomado: la red que acaba de abrir pudo traer una oferta durante la espera.
             if (Transferencias.Any(t => t.Activa) || _pendientes.Count > 0 || _ofertaEnDialogo != -1)
             {
-                Avisar("El nombre, la conexión y el límite se aplican al volver a abrir BeamLine, para no cortar lo que está en curso.", InfoBarSeverity.Informational);
+                // Sin guardar, «al volver a abrir» sería falso: se deja a la vista el aviso de que no se guardó.
+                if (guardado) Avisar("El nombre, la conexión y el límite se aplican al volver a abrir BeamLine, para no cortar lo que está en curso.", InfoBarSeverity.Informational);
                 return;
             }
             await CerrarAsync();

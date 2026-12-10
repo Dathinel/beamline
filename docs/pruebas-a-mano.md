@@ -18,7 +18,7 @@ Las juzga Daniel. Lo que encuentre entra como corrección.
 6. **Retirar antes de responder.** Envía y cancela en «ana» con el diálogo abierto en «beto»: el diálogo se cierra solo y aparece el aviso.
 7. **Sin preguntar.** Marca «Guardar lo suyo sin preguntar» al aceptar, o hazlo con el clic derecho sobre el equipo. El siguiente envío se guarda sin diálogo.
 8. **Ticket.** En «beto», pulsa «Copiar mi ticket» y pégalo en «Añadir por ticket» de «ana»: la zona dice «Se enviarán a quien te dio el ticket» y se puede enviar. El botón «+» lo deja guardado.
-9. **Ajustes.** Cambia el nombre de «ana»: en «beto» aparece con el nombre nuevo. Con «Solo tu red local», el estado lo dice.
+9. **Ajustes.** Cambia el nombre de «ana»: en «beto» aparece con el nombre nuevo. Con «Sin relé: tu red y tickets con dirección directa» en Ajustes, el estado lo dice.
 10. **Fluidez.** Mira si algo se ve torpe: tamaños, textos, la zona de soltar, el tema claro y el oscuro.
 
 ## Ya comprobado por Claude con el ratón (23-nov)

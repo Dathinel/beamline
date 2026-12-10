@@ -139,6 +139,7 @@ internal static class Autoprueba
         File.WriteAllText(bloqueado, """{"equipos":[{"clave":"abc"}]}""");
         Ajustes vacio;
         using (new FileStream(bloqueado, FileMode.Open, FileAccess.Read, FileShare.None)) vacio = Ajustes.Cargar(bloqueado);
+        Es(vacio.NoLeido && !Ajustes.Cargar(json).NoLeido, "ajustes ilegibles marcados");
         vacio.Guardar(bloqueado);
         vacio.Guardar(bloqueado); // el segundo guardado ya no aparta nada: el .bak sigue siendo el sano
         Es(vacio.Equipos.Count == 0 && Ajustes.Cargar(bloqueado + ".bak").Equipos is [{ Clave: "abc" }], "ajustes ilegibles apartados en .bak");
