@@ -16,9 +16,9 @@ App de envío de archivos tipo LocalSend que también funciona por internet: iro
 - El contrato está en `docs\protocolo.md`.
 - Entorno: `. build\entorno.ps1`. Por ahora usa el `.entorno` de la copia de trabajo de Sala.
 - Pruebas:
-  - Rust: `cd red; cargo test` (y `--features prueba` para la del relé local); `cargo deny check`. Hay 41: 21 unitarias (`src\equipo\pruebas.rs` y el reparto de `grupo.rs`) y 20 de punta a punta (`tests\transferencias.rs` y `tests\grupo.rs`, que incluye un miembro hostil del grupo).
+  - Rust: `cd red; cargo test --features prueba`; `cargo deny check`. Hay 60: 38 unitarias (`src\equipo\pruebas.rs`, `grupo.rs`, `nombres.rs`) y 22 de punta a punta (`tests	ransferencias.rs` y `tests\grupo.rs`, con un miembro hostil del grupo).
   - Linux: `BeamLine.slnx` no incluye `BeamLine.App.Desktop`. Tras tocar `src\BeamLine.App`, hay que correr `build\app-linux.ps1 -Autoprueba` (Docker).
-  - C#: `dotnet test BeamLine.slnx`. Hay 11, y 10 de ellas usan procesos reales.
+  - C#: `dotnet test BeamLine.slnx`. Hay 13, casi todas con procesos reales.
   - No hay CI todavía (el remoto existe desde el 23-nov; falta el workflow).
 
 ## Estado
@@ -56,6 +56,23 @@ Detalles que conviene saber:
   - El 10 (por el relé de n0 no deben ir archivos) pasa a la fase 3, con el relé propio.
   - Las preguntas 22-24 son para Daniel; abajo, con la opción recomendada.
   - Ojo: exportar desde iroh-blobs sobre el temporal ya reservado. Copiarlo a mano era un 46 % más lento.
+
+## Auditoría de fallos (9/10-dic)
+
+Tres rondas con agentes en paralelo y un verificador que intentaba refutar cada hallazgo: 57, 17 y 9 defectos confirmados, todos arreglados (commits 4a301b5, 8037ce6 y 99f2b0f), con pruebas nuevas. Entre ellos:
+- el latido del receptor (campo `latido` de la oferta): una copia de más de 10 min ya no corta el envío;
+- el plazo total para pares lentos del grupo;
+- `recibir` sin pasar de 1 MiB;
+- cerrar la app no borra lo bajado;
+- reanudar descuenta lo ya bajado del espacio exigido;
+- el código `ritmo`;
+- nombres con marcas de dirección rechazados;
+- instancia única por carpeta de datos;
+- confirmación al cerrar con transferencias en curso;
+- ajustes ilegibles apartados en `.bak` y con aviso;
+- textos y accesibilidad.
+
+Windows: autoprueba AOT en verde. Linux (Docker, Xvfb): la autoprueba pasa entera, pero una vez de 11 el proceso dio un fallo de segmentación al salir (139), con la máquina cargada; en 10 repeticiones no volvió a salir. Falta el repaso visual con ratón de estos cambios (huella sin cortar, cabecera, diálogos).
 
 ## Siguiente paso
 
