@@ -541,6 +541,32 @@ async fn ofertas_hostiles_no_llegan_a_la_app() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn el_limite_de_ofertas_por_minuto_llega_al_que_envia_como_ritmo() {
+    let c = Carpeta::nueva();
+    let (a, b) = (
+        equipo(&c.0, "ana", 1 << 40).await,
+        equipo(&c.0, "beto", 1 << 40).await,
+    );
+    aleatorio(&c.0.join("x.bin"), 10);
+    let (mut va, mut vb) = (Vec::new(), Vec::new());
+    // Diez ofertas rechazadas al llegar (no topan con las pendientes) agotan el minuto; la undécima se corta.
+    for i in 0..11 {
+        let e = a
+            .ofrecer(&b.billete(), vec![(c.0.join("x.bin"), "x.bin".into())])
+            .unwrap();
+        if i < 10 {
+            let o = esperar(&b, &mut vb, tipo("oferta")).await;
+            b.responder(o["oferta"].as_u64().unwrap(), vec![], None)
+                .unwrap();
+        }
+        let f = esperar(&a, &mut va, fin_de(e)).await;
+        assert_eq!(f["error"], if i < 10 { "rechazado" } else { "ritmo" });
+    }
+    a.cerrar().await;
+    b.cerrar().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn nadie_mas_puede_bajar_lo_ofrecido() {
     let c = Carpeta::nueva();
     let (a, b) = (

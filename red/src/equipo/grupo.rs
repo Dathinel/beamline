@@ -229,8 +229,8 @@ impl Equipo {
     }
 
     /// Mira con `observe` si `par` ya tiene `rango`. Lo da por perdido si se niega (no aceptó), se va, no tiene nada
-    /// en un rato, deja de avanzar, tarda demasiado o, con el relé de n0, no se llega a él directo. `None` si ni
-    /// siquiera se pudo conectar con él.
+    /// en un rato, deja de avanzar o tarda demasiado. `None` si no se pudo conectar con él o, con el relé de n0, no se
+    /// llegó a él directo.
     async fn esperar_trozo(
         &self,
         par: EndpointId,
@@ -247,8 +247,9 @@ impl Equipo {
             // shortcut: se mira esta conexión; la del descargador va al mismo par por el mismo socket.
             let hasta = tokio::time::Instant::now() + ESPERA_DIRECTA_PAR;
             while !conn.paths().iter().any(|p| p.is_selected() && p.is_ip()) {
+                // No hay ruta directa con este par: no depende del archivo, así que se descarta.
                 if tokio::time::Instant::now() >= hasta {
-                    return Some(false);
+                    return None;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }

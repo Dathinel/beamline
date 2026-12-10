@@ -82,6 +82,8 @@ public sealed partial class Transferencia(long id, bool entrante, string titulo,
     public int Aceptados { get; set; }
     /// <summary>Dónde se guarda lo recibido (la carpeta de Ajustes al aceptar).</summary>
     public string? Carpeta { get; set; }
+    /// <summary>En qué apertura de la red nació: su id solo vale dentro de ella.</summary>
+    internal int Red { get; set; }
     internal long BytesAntes { get; set; }
     internal DateTime CuandoAntes { get; set; }
     internal double Ritmo { get; set; }
@@ -151,6 +153,7 @@ internal static class Texto
         "huella" => "Un archivo cambió mientras se enviaba",
         "disco" => "No se pudo escribir en el disco",
         "ocupado" => "El otro equipo tiene demasiadas ofertas pendientes",
+        "ritmo" => "Son demasiados envíos seguidos a ese equipo. Espera un minuto y vuelve a enviarlo",
         "version" => "El otro equipo usa una versión de BeamLine que no es compatible",
         "cerrado" => "Se cerró BeamLine",
         "sin-directa" => "No se pudo conectar directo con el otro equipo, y por el relé público no se envían archivos. Usad la misma red o un relé propio (Ajustes)",

@@ -19,6 +19,7 @@ public partial class App : Application
         // Sin esto, una excepción en cualquier manejador cierra la app y corta las transferencias en curso.
         UnhandledException += (_, e) =>
         {
+            if (_ventana is null) return; // fallo de arranque: que el proceso caiga y suelte los mutex, no que quede vivo sin ventana
             e.Handled = true;
             Debug.WriteLine(e.Exception);
             _ventana?.Avisar("Eso no se pudo hacer. Si se repite, cierra y vuelve a abrir BeamLine.", InfoBarSeverity.Error);
@@ -29,8 +30,9 @@ public partial class App : Application
     {
         Arranque a = Arranque.Leer(Environment.GetCommandLineArgs());
         if (YaAbierta(a.Datos)) Environment.Exit(0);
-        _ventana = new MainWindow(a);
-        _ventana.Activate();
+        MainWindow v = new(a);
+        v.Activate();
+        _ventana = v; // solo con la ventana a la vista se tragan las excepciones
     }
 
     /// <summary>

@@ -11,7 +11,9 @@ using Windows.Storage;
 
 namespace BeamLine.App;
 
+#pragma warning disable CA1001 // _turnoRed vive lo que la ventana, y la ventana lo que el proceso
 public sealed partial class MainWindow : Window
+#pragma warning restore CA1001
 {
     private const int MaxArchivos = 4096; // docs/protocolo.md §4
     private const int MaxSinFila = 256;
@@ -26,6 +28,10 @@ public sealed partial class MainWindow : Window
     // Eventos de un id cuya fila aún no existe (el envío vuelve de «ofrecer» después de que llegue su respuesta).
     private readonly Dictionary<long, List<object>> _sinFila = [];
     private Beam? _beam;
+    // Cerrar y abrir la red, de uno en uno: dos aperturas a la vez compartirían identidad y almacén.
+    private readonly SemaphoreSlim _turnoRed = new(1, 1);
+    private int _red; // cuántas veces se ha abierto la red: los ids de beamline-red empiezan de nuevo en cada una
+    private bool _eligiendo;
     // Con qué se abrió la red en marcha: los ajustes pueden haber cambiado sin reabrirla.
     private (string Rele, bool SoloRele) _redAbierta = ("n0", false);
     private ContentDialog? _dialogo;
@@ -75,14 +81,18 @@ public sealed partial class MainWindow : Window
 
     private async Task IniciarAsync()
     {
-        await AbrirBeamAsync();
+        await _turnoRed.WaitAsync();
+        try { await AbrirBeamAsync(); }
+        finally { _turnoRed.Release(); }
         if (_arranque.Autoprueba is not null) await Autoprueba.CorrerAsync(this, _arranque);
     }
 
     // ---------- Red ----------
 
+    /// <summary>Siempre con <see cref="_turnoRed"/> tomado.</summary>
     private async Task AbrirBeamAsync()
     {
+        _red++;
         MiAlias.Text = _ajustes.Alias;
         MisIniciales.Text = Texto.Iniciales(_ajustes.Alias);
         Estado("Conectando…", Amarillo);
@@ -114,7 +124,7 @@ public sealed partial class MainWindow : Window
         catch (BeamException e)
         {
             Estado("Sin red", Rojo);
-            Avisar("No se pudo abrir la red: " + e.Message, InfoBarSeverity.Error);
+            Avisar($"No se pudo abrir la red: {e.Message.TrimEnd('.')}. Cierra y vuelve a abrir BeamLine.", InfoBarSeverity.Error);
         }
         ActualizarZona();
     }
@@ -191,6 +201,7 @@ public sealed partial class MainWindow : Window
     {
         if (_cierreConfirmado) return false;
         if (!Transferencias.Any(t => t.Activa) && _pendientes.Count == 0 && _ofertaEnDialogo == -1) return false;
+        Plataforma.TraerAlFrente(this); // cerrada desde la barra de tareas estando minimizada, la pregunta no se vería
         if (_hayDialogo) // solo cabe un ContentDialog a la vez
         {
             Avisar("No se cerró BeamLine: hay envíos o recepciones sin terminar. Responde primero al diálogo abierto.", InfoBarSeverity.Warning);
@@ -257,8 +268,9 @@ public sealed partial class MainWindow : Window
     private void ActualizarZona()
     {
         SinEquipos.Visibility = Destinos.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        TextoSinEquipos.Text = _redAbierta.SoloRele
-            ? "Con todo por tu relé no se buscan equipos en tu red. Pega un ticket abajo."
+        bool sinRed = _beam is null; // conectando, o la red no abrió o se detuvo: la cabecera dice cuál
+        TextoSinEquipos.Text = sinRed ? "Sin conexión: ahora no se buscan equipos."
+            : _redAbierta.SoloRele ? "Con todo por tu relé no se buscan equipos en tu red. Pega un ticket abajo."
             : "Buscando equipos… Los de tu red aparecen solos al abrir BeamLine en ellos. Para uno de fuera, pega su ticket abajo.";
         List<Destino> e = Elegidos;
         string? a = e.Count switch
@@ -267,9 +279,12 @@ public sealed partial class MainWindow : Window
             1 => e[0].Alias,
             _ => $"{e.Count} equipos a la vez",
         };
-        TextoZona.Text = a is null ? "Elige a quién enviar" : "Suelta aquí archivos o carpetas";
-        DetalleZona.Text = a is null ? "Marca un equipo de la lista o pega un ticket" : $"Se enviarán a {a}";
-        ElegirArchivos.IsEnabled = ElegirCarpeta.IsEnabled = a is not null && _beam is not null;
+        TextoZona.Text = sinRed ? "Sin conexión" : a is null ? "Elige a quién enviar" : "Suelta aquí archivos o carpetas";
+        DetalleZona.Text = sinRed ? "Se podrá enviar cuando conecte"
+            : a is not null ? $"Se enviarán a {a}"
+            : e.Count == 0 && !string.IsNullOrWhiteSpace(CajaBillete.Text) ? "Ese ticket no vale: cópialo entero, empieza por beam1"
+            : "Marca un equipo de la lista o pega un ticket";
+        ElegirArchivos.IsEnabled = ElegirCarpeta.IsEnabled = a is not null && !sinRed && !_eligiendo;
     }
 
     private void CajaBillete_TextChanged(object sender, TextChangedEventArgs e)
@@ -414,6 +429,7 @@ public sealed partial class MainWindow : Window
     /// <summary>Un selector cada vez (en Linux no son modales) y, si no hay ninguno que abrir, se dice.</summary>
     private async Task<T> Elegir<T>(Func<Task<T>> abrir, T nada)
     {
+        _eligiendo = true; // ActualizarZona corre sola (un equipo que aparece) y no debe volver a encender los botones
         ElegirArchivos.IsEnabled = ElegirCarpeta.IsEnabled = false;
         try
         {
@@ -431,6 +447,7 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
+            _eligiendo = false;
             ActualizarZona();
         }
     }
@@ -688,6 +705,7 @@ public sealed partial class MainWindow : Window
 
     private void Insertar(Transferencia t)
     {
+        t.Red = _red;
         Transferencias.Insert(0, t);
         if (_sinFila.Remove(t.Id, out List<object>? eventos))
             foreach (object e in eventos) AlEvento(t.Id, e);
@@ -695,7 +713,7 @@ public sealed partial class MainWindow : Window
 
     private void AlEvento(long id, object e)
     {
-        Transferencia? t = Transferencias.FirstOrDefault(x => x.Id == id);
+        Transferencia? t = Fila(Transferencias, id, _red);
         if (t is null)
         {
             if (_sinFila.Count < MaxSinFila || _sinFila.ContainsKey(id))
@@ -712,6 +730,10 @@ public sealed partial class MainWindow : Window
             case Fin f: AlTerminar(t, f); break;
         }
     }
+
+    /// <summary>La fila de un id en la red abierta ahora: las de antes de reabrirla siguen en la lista con ids que se repiten.</summary>
+    internal static Transferencia? Fila(IEnumerable<Transferencia> filas, long id, int red) =>
+        filas.FirstOrDefault(x => x.Id == id && x.Red == red);
 
     private static void AlResponder(Transferencia t, Respuesta r)
     {
@@ -768,7 +790,8 @@ public sealed partial class MainWindow : Window
         {
             t.Fallo = true;
             t.Progreso = 100; // barra entera en rojo: se ve de un vistazo que no salió
-            t.Estado = Texto.Error(f.Error);
+            // En un envío, «disco» es tanto no poder leer el archivo aquí como que el otro no pudiera guardarlo.
+            t.Estado = !t.Entrante && f.Error == "disco" ? "No se pudo leer un archivo de este equipo, o el otro equipo no pudo guardarlo" : Texto.Error(f.Error);
         }
     }
 
@@ -838,6 +861,7 @@ public sealed partial class MainWindow : Window
         }
         if (r == ContentDialogResult.Primary)
         {
+            List<string> avisos = []; // solo hay un InfoBar: lo que no se pudo guardar se dice junto, no uno encima de otro
             string nuevo = rele.SelectedIndex switch { 1 => "ninguno", 2 => url.Text.Trim(), _ => "n0" };
             if (rele.SelectedIndex == 2)
             {
@@ -847,7 +871,7 @@ public sealed partial class MainWindow : Window
                 }
                 else
                 {
-                    Avisar("La dirección del relé tiene que empezar por https://. No se cambió la conexión.", InfoBarSeverity.Warning);
+                    avisos.Add("La dirección del relé tiene que empezar por https://. No se cambió la conexión.");
                     nuevo = _ajustes.Rele;
                 }
             }
@@ -864,8 +888,13 @@ public sealed partial class MainWindow : Window
                 ruta = null;
             }
             if (ruta is null && carpeta.Text.Trim().Length > 0)
-                Avisar("Esa carpeta no vale: tiene que ser una ruta completa en la que se pueda escribir. Se deja la anterior.", InfoBarSeverity.Warning);
+                avisos.Add("Esa carpeta no vale: tiene que ser una ruta completa en la que se pueda escribir. Se deja la anterior.");
+            string propios = string.Join(" ", avisos);
+            if (avisos.Count > 0) Avisar(propios, InfoBarSeverity.Warning);
             await AplicarAjustesAsync(alias.Text.Trim(), ruta ?? "", nuevo, soloRele.IsChecked == true, mbs);
+            // Si al aplicar salió otro aviso (no se guardó, no abrió la red, «al volver a abrir»), los propios se le anteponen.
+            if (avisos.Count > 0 && Aviso.IsOpen && Aviso.Message != propios)
+                Avisar(propios + " " + Aviso.Message, Aviso.Severity == InfoBarSeverity.Error ? InfoBarSeverity.Error : InfoBarSeverity.Warning);
         }
         if (_pendientes.Count > 0 && !_hayDialogo) _ = MostrarOfertasAsync(); // ofertas llegadas con Ajustes abierto
     }
@@ -881,15 +910,25 @@ public sealed partial class MainWindow : Window
         _ajustes.LimiteSubidaMBs = limiteMBs;
         GuardarEquipos();
         if (!reabrir) return;
-        if (Transferencias.Any(t => t.Activa) || _pendientes.Count > 0)
+        // Espera a la apertura en marcha (el arranque u otro guardado): la última siempre abre con los ajustes vigentes.
+        await _turnoRed.WaitAsync();
+        try
         {
-            Avisar("El nombre, la conexión y el límite se aplican al volver a abrir BeamLine, para no cortar lo que está en curso.", InfoBarSeverity.Informational);
-            return;
+            // Se mira con el turno ya tomado: la red que acaba de abrir pudo traer una oferta durante la espera.
+            if (Transferencias.Any(t => t.Activa) || _pendientes.Count > 0 || _ofertaEnDialogo != -1)
+            {
+                Avisar("El nombre, la conexión y el límite se aplican al volver a abrir BeamLine, para no cortar lo que está en curso.", InfoBarSeverity.Informational);
+                return;
+            }
+            await CerrarAsync();
+            _sinFila.Clear();
+            foreach (Destino x in Destinos.Where(x => x.Cercano).ToList()) AlCambiarCercano(new Cercano(x.Clave, x.Alias, false));
+            await AbrirBeamAsync();
         }
-        await CerrarAsync();
-        _sinFila.Clear();
-        foreach (Destino x in Destinos.Where(x => x.Cercano).ToList()) AlCambiarCercano(new Cercano(x.Clave, x.Alias, false));
-        await AbrirBeamAsync();
+        finally
+        {
+            _turnoRed.Release();
+        }
     }
 
     internal void Avisar(string texto, InfoBarSeverity nivel)

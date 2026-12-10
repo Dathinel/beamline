@@ -43,6 +43,9 @@ internal static partial class Plataforma
         catch (System.ComponentModel.Win32Exception) { /* sin xdg-open no hay a quién pedírselo */ }
     }
 
+    // shortcut: en X11 no se saca de minimizada (Uno no lo asegura); verlo si alguien cierra desde el panel y no ve la pregunta.
+    public static void TraerAlFrente(Window v) => v.Activate();
+
     // shortcut: sin aviso de urgencia de X11; la oferta igual sale en el diálogo al volver a la ventana.
     public static void Parpadear(Window v)
     {

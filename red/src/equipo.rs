@@ -113,7 +113,8 @@ struct Pendiente {
     responder: oneshot::Sender<Respuesta>,
     /// Pasa a `activos` al aceptar, para que `cancelar` funcione desde ese instante.
     cancelar: CancellationToken,
-    archivos: Vec<(String, u64)>,
+    /// Nombre, tamaño y lo que ya había bajado en el almacén al llegar la oferta (una reanudación).
+    archivos: Vec<(String, u64, u64)>,
 }
 
 #[derive(Clone)]
@@ -193,7 +194,8 @@ impl Equipo {
     }
 
     async fn abrir_con_plazo(c: Config, inactividad: Duration) -> Result<Self, Fallo> {
-        if c.alias.trim().is_empty() || c.alias.chars().count() > 64 || c.alias.len() > 240 {
+        // Un alias que el receptor dejaría vacío (solo caracteres invisibles) haría rechazar todas las ofertas.
+        if alias_limpio(&c.alias).is_none() || c.alias.chars().count() > 64 || c.alias.len() > 240 {
             return fallo(
                 "invalid-parameters",
                 "El alias tiene que tener de 1 a 64 caracteres.",
@@ -204,6 +206,11 @@ impl Equipo {
                 "invalid-parameters",
                 "«almacen» tiene que ser una ruta absoluta.",
             );
+        }
+        // Antes de abrir el almacén: un rechazo con él abierto lo deja bloqueado un momento y el reintento da «disco».
+        // Solo relé con el de n0 pasaría los archivos por él, y por ahí no van (fase 0).
+        if c.solo_rele && !matches!(c.rele, Rele::Url(_)) {
+            return fallo("invalid-parameters", "«soloRele» necesita un relé propio.");
         }
         let mut gc = Options::new(&c.almacen);
         gc.gc = Some(GcConfig {
@@ -222,10 +229,6 @@ impl Equipo {
             }
         };
         if c.solo_rele {
-            // Solo relé con el de n0 pasaría los archivos por él, y por ahí no van (fase 0).
-            if !matches!(c.rele, Rele::Url(_)) {
-                return fallo("invalid-parameters", "«soloRele» necesita un relé propio.");
-            }
             b = b.clear_ip_transports();
         }
         #[cfg(feature = "prueba")]
@@ -744,6 +747,17 @@ impl Equipo {
         let r = self
             .ofrecer_por(&conn, id, archivos, grupo, turno_grupo, cancelar)
             .await;
+        // El otro cortó por su límite de ofertas por minuto: ni se cayó la red ni hay nada que reanudar.
+        let r = match r {
+            Err("red" | "sin-conexion")
+                if conn
+                    .close_reason()
+                    .is_some_and(|c| es_cierre(&c, cierre::RITMO)) =>
+            {
+                Err("ritmo")
+            }
+            r => r,
+        };
         // Si se cierra la app, el otro ve que este equipo se fue (`red`), no una cancelación.
         let codigo = match r {
             _ if self.0.cerrar.is_cancelled() => cierre::CERRADO,
@@ -1043,19 +1057,12 @@ impl Equipo {
             // Exportar con Copy deja una segunda copia en el almacén hasta la próxima limpieza.
             // shortcut: «mismo volumen» es la misma raíz de ruta; en Linux siempre lo es y pide el doble aunque sean discos distintos.
             let mismo = destino.components().next() == self.0.almacen.components().next();
-            // El almacén ocupa algo más que los datos (outboard de BLAKE3 ~0,4 % y blobs.db) y su volumen no debe quedar a cero.
-            let margen = total / 64 + (256 << 20);
+            let ya: u64 = indices.iter().map(|&i| p.archivos[i].2).sum();
+            let (en_destino, en_almacen) = hace_falta(total, ya, mismo);
             let mut comprometido = self.0.comprometido.lock().unwrap();
             for (carpeta, hace_falta) in [
-                (
-                    destino.as_path(),
-                    if mismo {
-                        total.saturating_mul(2).saturating_add(margen)
-                    } else {
-                        total
-                    },
-                ),
-                (self.0.almacen.as_path(), total.saturating_add(margen)),
+                (destino.as_path(), en_destino),
+                (self.0.almacen.as_path(), en_almacen),
             ] {
                 let libre =
                     fs4::available_space(carpeta).map_err(|e| Fallo("disco", e.to_string()))?;
@@ -1193,6 +1200,12 @@ impl Equipo {
             let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
             return;
         }
+        // shortcut: lo ya bajado se mide al llegar la oferta; si su reserva caduca antes de aceptar, la cuenta de espacio se queda corta. Medirlo al aceptar si pasa.
+        let mut ya = Vec::with_capacity(archivos.len());
+        for a in &archivos {
+            let local = self.0.store.remote().local(a.hash).await;
+            ya.push(local.map_or(0, |l| l.local_bytes().min(a.tamano)));
+        }
         let (responder, mut respuesta) = oneshot::channel();
         let cancelar = self.0.cerrar.child_token();
         let lleno = {
@@ -1206,7 +1219,8 @@ impl Equipo {
                         cancelar: cancelar.clone(),
                         archivos: archivos
                             .iter()
-                            .map(|a| (a.nombre.clone(), a.tamano))
+                            .zip(ya)
+                            .map(|(a, ya)| (a.nombre.clone(), a.tamano, ya))
                             .collect(),
                     },
                 );
@@ -1899,8 +1913,26 @@ fn igual(ruta: &Path, a: &Archivo) -> bool {
     h.update_mmap(ruta).is_ok() && h.finalize().as_bytes() == a.hash.as_bytes()
 }
 
+/// Bytes libres que hacen falta en el destino y en el almacén para aceptar `total` bytes con `ya` bajados antes
+/// (una reanudación). Lo ya bajado solo ahorra bajada: la copia al destino se hace entera.
+fn hace_falta(total: u64, ya: u64, mismo: bool) -> (u64, u64) {
+    // El almacén ocupa algo más que los datos (outboard de BLAKE3 ~0,4 % y blobs.db) y su volumen no debe quedar a cero.
+    let margen = total / 64 + (256 << 20);
+    let bajar = total.saturating_sub(ya);
+    let destino = if mismo {
+        total.saturating_add(bajar).saturating_add(margen)
+    } else {
+        total
+    };
+    (destino, bajar.saturating_add(margen))
+}
+
+fn es_cierre(r: &iroh::endpoint::ConnectionError, codigo: u32) -> bool {
+    matches!(r, iroh::endpoint::ConnectionError::ApplicationClosed(c) if c.error_code == VarInt::from_u32(codigo))
+}
+
 fn es_cancelado(r: &iroh::endpoint::ConnectionError) -> bool {
-    matches!(r, iroh::endpoint::ConnectionError::ApplicationClosed(c) if c.error_code == VarInt::from_u32(cierre::CANCELADO))
+    es_cierre(r, cierre::CANCELADO)
 }
 
 /// Alias de un par, apto para pintarlo: sin controles ni marcas de dirección, recortado y de 1 a 64 caracteres.

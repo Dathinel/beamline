@@ -60,6 +60,14 @@ internal static partial class Plataforma
     public static void Mostrar(string ruta) =>
         Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{ruta}\"")); // comillas solo en la ruta: explorer separa por comas
 
+    /// <summary>Saca la ventana de minimizada y la pone delante: un diálogo dentro de una ventana minimizada no se ve.</summary>
+    public static void TraerAlFrente(Window v)
+    {
+        // Solo si está minimizada: Restore() le quitaría el maximizado a una que ya se ve.
+        if (v.AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter { State: Microsoft.UI.Windowing.OverlappedPresenterState.Minimized } p) p.Restore();
+        v.Activate();
+    }
+
     /// <summary>Hace parpadear el botón de la barra de tareas hasta que la ventana vuelva al frente (sin robarle el foco a nadie).</summary>
     public static void Parpadear(Window v)
     {

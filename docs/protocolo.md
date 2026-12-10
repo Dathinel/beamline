@@ -10,9 +10,9 @@ Entre los dos se usa el protocolo de módulos v1 de Rodaje y Sala: named pipe, J
 
 | Función | Parámetros | Resultado |
 |---|---|---|
-| `abrir` | `identidad` (64 hex, clave **privada**), `alias` (1–64 caracteres), `almacen` (carpeta absoluta del almacén de iroh-blobs), `red` `{rele: "n0"\|"ninguno"\|URL https, soloRele, mdns, limiteSubida?}` (`soloRele` solo con un relé propio; `limiteSubida` en bytes por segundo), `tamanoMax`? (bytes que acepta por oferta; por defecto 1 TiB) | `clave` (pública, 64 hex), `billete` |
+| `abrir` | `identidad` (64 hex, clave **privada**), `alias` (1–64 caracteres; no vale el que quedaría vacío al limpiarlo como en §3), `almacen` (carpeta absoluta del almacén de iroh-blobs), `red` `{rele: "n0"\|"ninguno"\|URL https, soloRele, mdns, limiteSubida?}` (`soloRele` solo con un relé propio; `limiteSubida` en bytes por segundo), `tamanoMax`? (bytes que acepta por oferta; por defecto 1 TiB) | `clave` (pública, 64 hex), `billete` |
 | `ofrecer` | `a`: clave de un equipo cercano o billete, o una lista de 1 a 8 de ellos (§7); `archivos`: lista (1–4096) de `{ruta, nombre}`, donde `ruta` es el archivo local absoluto y `nombre` la ruta relativa que verá el otro con `/` (la app expande las carpetas) | `envio` (u64), o `envios` (uno por destino, en el orden de `a`) si `a` es una lista. Saca las huellas una vez, conecta y ofrece en segundo plano; el resto llega por eventos |
-| `responder` | `oferta` (u64), `aceptar` (índices de `archivos`; vacío o ausente = rechazar), `destino` (carpeta absoluta) | — Comprueba el espacio libre (`espacio`; el doble si el almacén está en el mismo volumen que `destino`, porque hasta la próxima limpieza hay dos copias; en el volumen del almacén, además, un margen de 1/64 de lo aceptado más 256 MiB) y empieza a bajar. Descuenta también el espacio comprometido por las otras aceptaciones |
+| `responder` | `oferta` (u64), `aceptar` (índices de `archivos`; vacío o ausente = rechazar), `destino` (carpeta absoluta) | — Comprueba el espacio libre (`espacio`; el doble si el almacén está en el mismo volumen que `destino`, porque hasta la próxima limpieza hay dos copias; en el volumen del almacén, además, un margen de 1/64 de lo aceptado más 256 MiB) y empieza a bajar. Lo ya bajado de una reanudación se descuenta de lo que queda por bajar, no de la copia al destino; se mide al llegar la oferta. Descuenta también el espacio comprometido por las otras aceptaciones |
 | `cancelar` | `id` (un envío o una oferta recibida) | — Si la oferta aún no tiene respuesta, la rechaza |
 | `recibir` | `esperaMs` (hasta 30 000) | `eventos`: lista. Llamada larga y cancelable. Cada resultado lleva como mucho unos 900 KiB de eventos, y siempre al menos uno; el resto sale en la llamada siguiente (§5) |
 | `estado` | — | `clave`, `alias`, `billete`, `cercanos` `[{clave, alias}]`, `releConectado`, `subidos` (bytes de datos servidos desde que se abrió) |
@@ -43,9 +43,10 @@ Los `error` de `fin` son estos:
 - `cancelado`;
 - `sin-conexion`;
 - `red`;
-- `huella` (el archivo cambió mientras se enviaba y el otro cortó la descarga; lo dice el que envía, el que recibe ve `red`). Un rechazo, `ocupado`, `version` o `sin-conexion` conservan su código aunque el archivo haya cambiado;
+- `huella` (el archivo cambió mientras se enviaba y el otro cortó la descarga; lo dice el que envía, el que recibe ve `red`). Un rechazo, `ocupado`, `ritmo`, `version` o `sin-conexion` conservan su código aunque el archivo haya cambiado;
 - `disco`;
 - `ocupado` (el otro tiene demasiadas ofertas pendientes);
+- `ritmo` (el otro ya recibió de este equipo 10 ofertas en el último minuto y no leyó esta, §5; solo en el que envía);
 - `version`;
 - `sin-directa` (con el relé de n0 no se consiguió conexión directa en 20 s: por ese relé no van archivos, §7).
 
@@ -109,7 +110,7 @@ El alias de otro equipo, venga de una oferta o de mDNS, llega a la app sin carac
 | Resultado de `recibir` | Unos 900 KiB de eventos | El resto sale en la llamada siguiente |
 | Tamaño de una oferta | `tamanoMax` del que recibe | Se rechaza sola (`fin` `rechazado` en el que envía) |
 | Ofertas pendientes, incluidas las que aún leen su cuerpo | 4 en total y 2 por par; se comprueba antes de leer el cuerpo | `ocupado` |
-| Ofertas por minuto y por clave | 10 | Se cierra sin avisar a la app |
+| Ofertas por minuto y por clave | 10 | El que recibe cierra la conexión con el código 3, sin leer la oferta ni avisar a su app. El que envía termina con `fin` `ritmo`; un emisor 0.0.1 no mira ese código y da `red` o `sin-conexion` |
 | Transferencias a la vez | 4 por lado | Las demás esperan turno (§3) |
 | Envío sin avanzar ni señal de vida del otro (§3); recepción sin avanzar; receptor esperando `listo` | 10 minutos | `fin` `red` y liberación del turno |
 | Tiempo sin respuesta | 10 minutos | El que recibe retira la oferta |
@@ -124,7 +125,7 @@ Un billete es `beam1` seguido de base64url del JSON de la `EndpointAddr`, que ll
 
 **Envío a varios.** `ofrecer` con una lista en `a` abre un envío por destino, con los archivos importados una sola vez. La importación corre a la vez que los envíos: cancelar uno da su `fin` `cancelado` en el acto, y cancelarlos todos para también la importación. Si son dos o más, cada oferta lleva `grupo`: los billetes de todos los destinos, en el mismo orden para todos.
 - El grupo ocupa **un solo turno** de envío: lo toma el primero que acepta y se suelta al acabar el último.
-- El que recibe rechaza la oferta (marco inválido) si `grupo` no tiene de 2 a 8 billetes válidos y distintos, si no está él exactamente una vez o si está el que envía. Las direcciones del grupo solo se apuntan si acepta, y solo las de equipos que no conocía; se olvidan cuando deja de compartir la última recepción de grupo que las usa, salvo que entre tanto el usuario haya enviado algo a ese equipo. Con `soloRele` no se apunta ninguna, porque iroh conectaría al relé que dijera el emisor: los receptores no se reparten trozos y todo llega del emisor.
+- El que recibe rechaza la oferta (marco inválido) si `grupo` no tiene de 2 a 8 billetes válidos y distintos, si no está él exactamente una vez o si está el que envía. Las direcciones del grupo solo se apuntan si acepta, y solo las de equipos que no conocía; se olvidan cuando deja de compartir la última recepción de grupo que las usa, salvo que entre tanto el usuario haya enviado algo a ese equipo. Con `soloRele` no se apunta ninguna, porque iroh conectaría al relé que dijera el emisor: a los miembros que no conocía ya no llega y sus trozos se los pide al emisor. Sigue sirviendo su trozo a los demás por su relé.
 - Cada archivo de 4 MiB o más se parte en tantos trozos como receptores, alineados a bloques de 16 KiB; el último acaba en el último KiB del archivo. El receptor `k` baja el trozo `k` del emisor. Cada uno de los demás trozos se lo pregunta con `observe` al receptor que le toca y, en cuanto lo tiene entero, se lo pide a él. Se pasa al emisor si:
   - ese receptor se niega (no aceptó) o se va;
   - no tiene nada en 10 s, por ejemplo porque se saltó el archivo al tenerlo ya;
@@ -133,7 +134,7 @@ Un billete es `beam1` seguido de base64url del JSON de la `EndpointAddr`, que ll
   - sirve más despacio de 512 KiB/s (tope por trozo);
   - con el relé de n0, no se llega a él directo en 5 s.
 
-  Un receptor al que no se pudo conectar, o que no sirvió el trozo que decía tener, se descarta para los demás archivos de esa recepción: sus trozos se piden ya al emisor. No tener el trozo a tiempo no descarta.
+  Un receptor al que no se pudo conectar, al que con el relé de n0 no se llegó directo en 5 s, o que no sirvió el trozo que decía tener, se descarta para los demás archivos de esa recepción: sus trozos se piden ya al emisor. No tener el trozo a tiempo no descarta.
 
   Al final se pide al emisor lo que falte, que normalmente es nada.
 - **Qué sirve un receptor a los demás:** desde `listo`, solo **su trozo** (`get` con rangos dentro de él y `observe`) de las huellas que aceptó y que no tenía ya enteras antes. Así, quien sepa una huella no puede sacarla metiéndose en un grupo. Lo sigue haciendo 2 minutos después de terminar, con los blobs protegidos de la limpieza (también los de los archivos ya publicados mientras baja los siguientes); si cancela, deja de servir en el acto.

@@ -113,7 +113,7 @@ internal static class Autoprueba
         Environment.Exit(ok ? 0 : 1);
     }
 
-    /// <summary>Textos, ajustes dañados, nombres repetidos y filas atascadas. Devuelve lo que falle.</summary>
+    /// <summary>Textos, ajustes dañados o ilegibles, nombres repetidos y filas atascadas o de otra apertura. Devuelve lo que falle.</summary>
     private static List<string> Sueltas(string dir)
     {
         List<string> mal = [];
@@ -125,7 +125,7 @@ internal static class Autoprueba
         Directory.CreateDirectory(Path.Combine(dir, "a"));
         Directory.CreateDirectory(Path.Combine(dir, "b"));
         Es(Texto.Tamano(1536) == "1,5 KB" && Texto.Tamano(9L << 28) == "2,25 GB" && Texto.Tamano(1024) == "1 KB", "tamaños con coma");
-        Es(Texto.Error("codigo-nuevo") == "Falló (codigo-nuevo)" && !Texto.Error("demasiado-grande").Contains('-'), "errores sin el código desnudo");
+        Es(Texto.Error("codigo-nuevo") == "Falló (codigo-nuevo)" && !Texto.Error("demasiado-grande").Contains('-') && Texto.Error("ritmo").Contains("minuto"), "errores sin el código desnudo");
         Es(Texto.Carpeta($" \"{dir}\" ") == dir && Texto.Carpeta("Recibido") is null && Texto.Carpeta("") is null, "carpeta de Ajustes");
 
         string json = Path.Combine(dir, "nulos.json");
@@ -134,6 +134,14 @@ internal static class Autoprueba
         Es(a.Alias == Environment.MachineName && a.Rele == "n0" && a.Carpeta.Length > 0 && a.Equipos is [{ Clave: "abc", Alias: "" }], "ajustes con nulos");
         File.WriteAllText(json, """{"equipos":null}""");
         Es(Ajustes.Cargar(json).Equipos.Count == 0, "ajustes sin equipos");
+        // Bloqueado por otro programa al arrancar: se carga vacío, pero guardar no puede llevarse por delante el archivo sano.
+        string bloqueado = Path.Combine(dir, "bloqueado.json");
+        File.WriteAllText(bloqueado, """{"equipos":[{"clave":"abc"}]}""");
+        Ajustes vacio;
+        using (new FileStream(bloqueado, FileMode.Open, FileAccess.Read, FileShare.None)) vacio = Ajustes.Cargar(bloqueado);
+        vacio.Guardar(bloqueado);
+        vacio.Guardar(bloqueado); // el segundo guardado ya no aparta nada: el .bak sigue siendo el sano
+        Es(vacio.Equipos.Count == 0 && Ajustes.Cargar(bloqueado + ".bak").Equipos is [{ Clave: "abc" }], "ajustes ilegibles apartados en .bak");
 
         string uno = Path.Combine(dir, "a", "foto.jpg"), otro = Path.Combine(dir, "b", "FOTO.jpg");
         File.WriteAllText(uno, "1");
@@ -146,6 +154,10 @@ internal static class Autoprueba
         Transferencia viva = new(2, false, "", 0) { Estado = estado, Ritmo = 50e6, CuandoAntes = ahora.AddSeconds(-2) };
         MainWindow.MarcarAtascadas([parada, viva], ahora);
         Es(parada is { Estado: "1 GB de 2 GB · sin avance", Ritmo: 0 } && parada.CuandoAntes == default && viva.Estado == estado && viva.Ritmo > 0, "fila atascada");
+
+        // Tras reabrir la red el id 1 se repite: un evento de la red nueva no es de la fila de antes.
+        Transferencia nueva = new(1, false, "", 0) { Red = 2 };
+        Es(MainWindow.Fila([parada], 1, 2) is null && MainWindow.Fila([nueva, parada], 1, 2) == nueva && MainWindow.Fila([nueva, parada], 1, 0) == parada, "fila de otra apertura de la red");
         return mal;
     }
 

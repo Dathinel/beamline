@@ -23,6 +23,7 @@ internal sealed class Ajustes
     /// <summary>MiB por segundo que sirve como mucho este equipo; 0, sin límite.</summary>
     public double LimiteSubidaMBs { get; set; }
     public List<Guardado> Equipos { get; set; } = [];
+    private bool _noLeido; // el archivo existía y no se pudo leer: no se pisa sin apartarlo
 
     public static Ajustes Cargar(string archivo)
     {
@@ -34,7 +35,8 @@ internal sealed class Ajustes
         }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
         {
-            // Dañado o ilegible: se empieza de cero sin pisarlo hasta el próximo guardado.
+            // Dañado o ilegible (bloqueado por otro programa): se empieza de cero y el primer guardado lo aparta como .bak.
+            a._noLeido = true;
         }
         // Un null escrito a mano o por otra versión no debe impedir arrancar.
         Ajustes def = new();
@@ -51,6 +53,11 @@ internal sealed class Ajustes
         Directory.CreateDirectory(Path.GetDirectoryName(archivo)!);
         string tmp = archivo + ".tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(this, AjustesJson.Default.Ajustes));
+        if (_noLeido && File.Exists(archivo))
+        {
+            File.Move(archivo, archivo + ".bak", true); // si sigue bloqueado lanza IOException y no se pisa
+            _noLeido = false;
+        }
         File.Move(tmp, archivo, true);
     }
 }

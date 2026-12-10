@@ -85,7 +85,7 @@ fn pendiente(e: &Equipo, id: u64, tamano: u64) -> oneshot::Receiver<Respuesta> {
         Pendiente {
             responder: tx,
             cancelar: CancellationToken::new(),
-            archivos: vec![("a.bin".into(), tamano)],
+            archivos: vec![("a.bin".into(), tamano, 0)],
         },
     );
     rx
@@ -889,6 +889,32 @@ fn alias_de_par_se_limpia() {
         leer_oferta(&oferta("Ana\nHuella: x")).unwrap().0,
         "AnaHuella: x"
     );
+}
+
+#[tokio::test]
+async fn un_alias_propio_solo_de_invisibles_no_abre() {
+    let c = Carpeta::nueva();
+    let r = Equipo::abrir(Config {
+        alias: "\u{200B}\u{FEFF}".into(),
+        ..config(&c, "e")
+    })
+    .await;
+    assert_eq!(r.err().unwrap().0, "invalid-parameters");
+}
+
+#[test]
+fn reanudar_no_vuelve_a_pedir_el_espacio_de_lo_ya_bajado() {
+    const G: u64 = 1 << 30;
+    let margen = 20 * G / 64 + (256 << 20);
+    assert_eq!(
+        hace_falta(20 * G, 18 * G, true),
+        (22 * G + margen, 2 * G + margen)
+    );
+    assert_eq!(
+        hace_falta(20 * G, 0, true),
+        (40 * G + margen, 20 * G + margen)
+    );
+    assert_eq!(hace_falta(20 * G, 18 * G, false), (20 * G, 2 * G + margen));
 }
 
 #[tokio::test]
