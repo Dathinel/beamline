@@ -11,7 +11,8 @@ $dist = Join-Path $Raiz 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 # Los avisos de licencia de terceros los genera build\avisos.ps1 (van en el tar y en el zip).
 & (Join-Path $PSScriptRoot 'avisos.ps1')
-$docker = @('run', '--rm', '-v', "${Raiz}:/src:ro", '-v', "${dist}:/out", '-v', 'beamline-nuget:/root/.nuget/packages',
+# DNS públicos fijos: el DNS interno de Docker Desktop falla a ratos y la compilación baja paquetes y Rust.
+$docker = @('run', '--rm', '--dns', '1.1.1.1', '--dns', '8.8.8.8', '-v', "${Raiz}:/src:ro", '-v', "${dist}:/out", '-v', 'beamline-nuget:/root/.nuget/packages',
     '-v', 'beamline-cargo:/usr/local/cargo/registry', '-v', 'beamline-target:/target', 'beamline-linux',
     'sh', '/src/build/linux/app-linux.sh', $Version)
 if ($Autoprueba) { $docker += '--autoprueba' }

@@ -74,6 +74,8 @@ Tres rondas con agentes en paralelo y un verificador que intentaba refutar cada 
 
 Windows: autoprueba AOT en verde. Linux (Docker, Xvfb): la autoprueba pasa entera, pero una vez de 11 el proceso dio un fallo de segmentación al salir (139), con la máquina cargada; en 10 repeticiones no volvió a salir. Falta el repaso visual con ratón de estos cambios (huella sin cortar, cabecera, diálogos).
 
+**Defecto conocido del envío a varios (10-dic, viene de la 0.0.1):** `a_tres_a_la_vez_el_emisor_sube_una_vez` y `a_tres_con_un_tamano_que_no_cuadra_con_los_bloques` (`tests\grupo.rs`) fallan a menudo: el emisor sube 40 MiB por 24 (dos trozos de 8 MiB de más). El código de antes de la auditoría (a286fb7) falla igual, 4 de 5 vueltas. Los archivos llegan bien; se pierde parte del ahorro. Sospecha sin confirmar: un receptor pregunta (`observe`) por el trozo de otro que aún no ha aceptado, se le niega y lo pide al emisor (`esperar_trozo` en `grupo.rs`). Con personas que aceptan a destiempo pasaría casi siempre. La 0.0.2 se publicó saltando esas dos pruebas (`--skip a_tres_`).
+
 ## Siguiente paso
 
 **Fase 5: solo Android** (Daniel, 23-nov). Antes de código: plan por fases con stack comparado y aprobación de Daniel. iOS y lo demás aparcado queda fuera (`docs\plan.md`).
